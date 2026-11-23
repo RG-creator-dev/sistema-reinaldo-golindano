@@ -1,3 +1,5 @@
 {
-  "initial_balance_usd": 225.83
+  "active_month": "2026-11",
+  "initial_balance_usd": 0.0,
+  "monthly_initial_balances": {}
 }

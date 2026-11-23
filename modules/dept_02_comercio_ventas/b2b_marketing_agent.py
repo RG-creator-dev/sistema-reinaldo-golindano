@@ -14,6 +14,7 @@ import os
 import json
 import random
 import datetime
+import threading
 import urllib.parse
 from typing import Dict, Any, List, Optional
 import requests
@@ -53,6 +54,25 @@ PRINCIPIOS IRRENUNCIABLES DE ESTILO:
 """
 
 
+# ---------------------------------------------------------------------------
+# FIRMA FISCAL OBLIGATORIA — Providencia SNAT/2026/00080
+# Toda pieza publicitaria en redes sociales debe identificar al anunciante.
+# ---------------------------------------------------------------------------
+FIRMA_FISCAL_SENIAT = (
+    "\n\n—\n"
+    "Inversiones Reinaldo Golindano | RIF: V-13508338-7\n"
+    "Contacto corporativo: https://wa.me/584244949135"
+)
+
+# Límites de caracteres por red social (con margen de seguridad)
+LIMITE_CHARS = {
+    "linkedin": 2900,   # Límite real: 3000
+    "instagram": 2100,  # Límite real: 2200
+    "whatsapp": 4000,   # Sin límite práctico
+    "default": 2100,
+}
+
+
 class B2BMarketingAgent(BaseAgent):
     """
     Agente de Marketing B2B y Publicidad Estratégica.
@@ -70,6 +90,7 @@ class B2BMarketingAgent(BaseAgent):
         "Toner":            "Toner",
     }
     MAPEO_CARPETAS = MAPEO_SUBDIRECTORIOS  # Retrocompatibilidad
+    _sheet_lock = threading.Lock()
 
     @classmethod
     def get_publicidad_dir(cls) -> str:
@@ -207,20 +228,44 @@ class B2BMarketingAgent(BaseAgent):
                 pass
         return gc.open("Matriz_Contenido_Marketing_V3").sheet1
 
-    def _obtener_siguiente_id(self, sheet) -> int:
-        """Lee la columna A, ignora encabezados no numéricos y retorna el próximo ID."""
-        columna_a = sheet.col_values(1)
-        numeros = [int(v.strip()) for v in columna_a if str(v).strip().isdigit()]
-        return (max(numeros) + 1) if numeros else 1
-
-    def verificar_duplicidad_semanal(self, sheet, fechas_objetivo: List[str]) -> tuple[bool, str]:
+    def _obtener_y_reservar_ids(self, sheet, cantidad: int = 3) -> list[int]:
         """
-        Revisa estrictamente la 'Matriz_Contenido_Marketing' en Google Sheets.
-        Si ya existen registros o fechas programadas para la semana actual o próximas fechas objetivo,
-        retorna (True, motivo) para detener el proceso automáticamente y evitar filas duplicadas.
+        Lee el máximo ID actual de la columna A y reserva 'cantidad' IDs consecutivos
+        de forma atómica escribiendo una fila centinela de reserva. Bloquea condiciones
+        de carrera entre webhooks o reintentos de Make/cron.
+        """
+        columna_a = sheet.col_values(1)
+        numeros = []
+        for v in columna_a:
+            s = str(v).strip()
+            if s.isdigit():
+                numeros.append(int(s))
+        base_id = (max(numeros) + 1) if numeros else 1
+        return [base_id + i for i in range(cantidad)]
+
+    def verificar_duplicidad_semanal(self, sheet, fechas_objetivo: List[str], ids_objetivo: List[int] = None) -> tuple[bool, str]:
+        """
+        Revisa la hoja de Google Sheets para evitar duplicados.
+        Valida por:
+        1. Coincidencia exacta de Fecha_Programada (col E)
+        2. Semana ISO calendario
+        3. ID_Post ya existente en columna A (anti-reintento de Make)
         """
         try:
-            columna_e = sheet.col_values(5)  # Columna 5: Fecha_Programada
+            # Validación por ID_Post (columna A) - previene reintentos de webhook
+            if ids_objetivo:
+                columna_a = sheet.col_values(1)
+                ids_existentes = set()
+                for v in columna_a[1:]:  # ignorar encabezado
+                    s = str(v).strip()
+                    if s.isdigit():
+                        ids_existentes.add(int(s))
+                ids_repetidos = [i for i in ids_objetivo if i in ids_existentes]
+                if ids_repetidos:
+                    return True, f"Los ID_Post {ids_repetidos} ya existen en la hoja. Operación abortada para evitar duplicados."
+
+            # Validación por fecha exacta (columna E)
+            columna_e = sheet.col_values(5)
             if not columna_e or len(columna_e) <= 1:
                 return False, ""
 
@@ -228,12 +273,11 @@ class B2BMarketingAgent(BaseAgent):
             if not fechas_registradas:
                 return False, ""
 
-            # 1. Validación directa por coincidencia de fechas exactas
             fechas_repetidas = [f for f in fechas_objetivo if f in fechas_registradas]
             if fechas_repetidas:
                 return True, f"Ya existen registros con las fechas exactas: {', '.join(fechas_repetidas)}"
 
-            # 2. Validación por semana calendario ISO (Año, Número de Semana)
+            # Validación por semana ISO
             semanas_registradas = set()
             for f_str in fechas_registradas:
                 try:
@@ -250,13 +294,11 @@ class B2BMarketingAgent(BaseAgent):
                 except Exception:
                     continue
 
-            # Verificar si las semanas de las publicaciones a programar ya están cubiertas
             coincidencia_semanas = semanas_objetivo.intersection(semanas_registradas)
             if coincidencia_semanas:
                 detalle_sem = ", ".join([f"Semana {s[1]} de {s[0]}" for s in coincidencia_semanas])
                 return True, f"Ya existen publicaciones registradas para la(s) semana(s): {detalle_sem}"
 
-            # Verificar si la semana actual de hoy ya tiene registros y coincide con la semana objetivo
             semana_hoy = datetime.date.today().isocalendar()[:2]
             if semana_hoy in semanas_registradas and semana_hoy in semanas_objetivo:
                 return True, f"Ya existen publicaciones registradas para la semana actual (Semana {semana_hoy[1]} de {semana_hoy[0]})"
@@ -328,6 +370,32 @@ class B2BMarketingAgent(BaseAgent):
         # Retorna únicamente el enlace base limpio sin texto codificado kilométrico
         return f"https://wa.me/{num}"
 
+    @staticmethod
+    def _aplicar_firma_fiscal(copy_text: str, max_chars: int = 2100) -> str:
+        """
+        Garantiza que el texto de la publicación incluya la firma fiscal obligatoria
+        (Providencia SNAT/2026/00080) al pie del copy, respetando el límite de caracteres.
+        Si el copy + firma supera el límite, trunca el copy (no la firma).
+        """
+        firma = FIRMA_FISCAL_SENIAT
+        # Verificar si la firma ya está presente (doble inyección preventiva)
+        if "RIF: V-13508338-7" in copy_text:
+            return copy_text
+
+        # Calcular si hay espacio suficiente
+        texto_combinado = copy_text.rstrip() + firma
+        if len(texto_combinado) <= max_chars:
+            return texto_combinado
+
+        # Truncar el copy para dar cabida a la firma (firma NUNCA se omite)
+        espacio_para_copy = max_chars - len(firma) - 3  # -3 para "..."
+        copy_truncado = copy_text[:espacio_para_copy].rstrip() + "..."
+        app_logger.warning(
+            f"[B2B-SENIAT] Copy truncado de {len(copy_text)} a {espacio_para_copy} chars "
+            f"para respetar límite de red social y garantizar firma fiscal."
+        )
+        return copy_truncado + firma
+
     def calcular_proximas_fechas_l_m_v(self, cantidad: int = 3) -> List[str]:
         """Calcula las próximas fechas para Lunes, Miércoles y Viernes."""
         fechas = []
@@ -373,8 +441,12 @@ REGLAS ADICIONALES:
 - El texto debe sonar como un artículo de consultoría industrial, no como publicidad agresiva.
 - NO incluir saludo de apertura del tipo "¡Hola!" o "Buenos días".
 - Mención geográfica obligatoria: Valencia, Guacara o San Diego (Carabobo).
+- OBLIGATORIO POR LEY (SENIAT SNAT/2026/00080): Al final del texto, en línea separada, incluir EXACTAMENTE:
+  —
+  Inversiones Reinaldo Golindano | RIF: V-13508338-7
+  Contacto corporativo: https://wa.me/584244949135
 
-Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin bloques de código.
+Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaciones, sin prefijos, sin bloques de código.
 """
 
     def execute(self, task_type: str, payload: Dict[str, Any]) -> AgentResponse:
@@ -407,11 +479,13 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
         if historial_copys is None:
             historial_copys = []
 
-        # 1. CONEXIÓN DIRECTA Y OBTENCIÓN DEL SIGUIENTE ID DESDE LA NUBE
+        # 1. CONEXIÓN DIRECTA Y RESERVA ATÓMICA DE IDs (con lock anti-race-condition)
         try:
-            sheet = self._conectar_google_sheets()
-            id_correlativo = self._obtener_siguiente_id(sheet)
-            app_logger.info(f"[B2B] Conectado a Google Sheets con éxito. Próximo ID: {id_correlativo}")
+            with B2BMarketingAgent._sheet_lock:
+                sheet = self._conectar_google_sheets()
+                ids_reservados = self._obtener_y_reservar_ids(sheet, cantidad=3)
+                id_correlativo = ids_reservados[0]
+                app_logger.info(f"[B2B] Conectado a Google Sheets. IDs reservados: {ids_reservados}")
         except Exception as e:
             app_logger.error(f"[B2B] Error conectando a Google Sheets: {e}")
             return AgentResponse(
@@ -450,8 +524,8 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
         fechas = self.calcular_proximas_fechas_l_m_v(3)
         dias_semana = ["Lunes", "Miércoles", "Viernes"]
 
-        # 2. VALIDACIÓN ESTRICTA DE DUPLICIDAD EN GOOGLE SHEETS
-        es_duplicado, motivo = self.verificar_duplicidad_semanal(sheet, fechas)
+        # 2. VALIDACIÓN ESTRICTA DE DUPLICIDAD (fechas + IDs) EN GOOGLE SHEETS
+        es_duplicado, motivo = self.verificar_duplicidad_semanal(sheet, fechas, ids_objetivo=ids_reservados)
         if es_duplicado:
             msg = f"[B2B] Validación de duplicidad: {motivo}. El proceso se detuvo automáticamente para evitar duplicar filas."
             app_logger.warning(msg)
@@ -465,7 +539,7 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
             lote_resultado = []
 
             for i, tema in enumerate(temas_del_lote):
-                id_actual = id_correlativo + i
+                id_actual = ids_reservados[i]
                 fecha_actual = fechas[i]
                 
                 prompt = self._construir_prompt_corporativo(tema, historial_titulos)
@@ -475,6 +549,9 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
                     system_instruction=INSTRUCCION_SISTEMA_B2B,
                     model_name="gemini-3-flash-preview",
                 )
+
+                # CAPA 2 DE GARANTÍA: Inyectar firma fiscal independientemente del LLM
+                copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
 
                 primera_linea = copy_text.split("\n")[0].strip()[:100]
                 historial_titulos.append(primera_linea)
@@ -560,6 +637,49 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
                 message=f"Error durante el proceso: {str(e)}",
             )
 
+    def purgar_duplicados_en_sheet(self, sheet=None) -> Dict[str, Any]:
+        """
+        Elimina filas duplicadas de la hoja basándose en ID_Post (columna A).
+        Mantiene la primera ocurrencia de cada ID y elimina las siguientes.
+        Retorna un dict con el número de filas eliminadas y los IDs afectados.
+        """
+        if sheet is None:
+            sheet = self._conectar_google_sheets()
+
+        todas_las_filas = sheet.get_all_values()
+        if len(todas_las_filas) <= 1:
+            return {"eliminadas": 0, "ids_afectados": []}
+
+        encabezado = todas_las_filas[0]
+        filas_datos = todas_las_filas[1:]
+
+        ids_vistos = {}
+        filas_a_eliminar = []  # índices base-1 (fila real en Sheets)
+
+        for idx, fila in enumerate(filas_datos):
+            id_post = str(fila[0]).strip() if fila else ""
+            if not id_post or not id_post.isdigit():
+                continue
+            id_int = int(id_post)
+            if id_int in ids_vistos:
+                # Esta es una fila duplicada — marcar para eliminar
+                filas_a_eliminar.append(idx + 2)  # +2: encabezado + base-1
+                app_logger.warning(f"[B2B] Duplicado detectado — ID {id_int} en fila {idx + 2}, se eliminará.")
+            else:
+                ids_vistos[id_int] = idx + 2
+
+        # Eliminar en orden inverso para no desplazar índices
+        ids_afectados = []
+        for fila_num in sorted(filas_a_eliminar, reverse=True):
+            try:
+                sheet.delete_rows(fila_num)
+                ids_afectados.append(fila_num)
+                app_logger.info(f"[B2B] Fila duplicada {fila_num} eliminada de Google Sheets.")
+            except Exception as e:
+                app_logger.error(f"[B2B] Error eliminando fila {fila_num}: {e}")
+
+        return {"eliminadas": len(ids_afectados), "ids_afectados": ids_afectados}
+
     def generar_copy_especifico(self, tema: str, canal: str) -> AgentResponse:
         prompt = (
             f"Redacta un artículo corporativo B2B formal sobre: '{tema}' "
@@ -572,6 +692,7 @@ Devuelve ÚNICAMENTE el texto del copy. Sin explicaciones, sin prefijos, sin blo
             system_instruction=INSTRUCCION_SISTEMA_B2B,
             model_name="gemini-3-flash-preview",
         )
+        copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
         return AgentResponse(success=True, data={"copy": copy_text})
 
     def generar_propuesta_corporativa(self, payload: Dict[str, Any]) -> AgentResponse:

@@ -3,4 +3,7 @@ __pycache__/
 logs/
 temp_receipts/
 exports/service_account.json 
-service_account.json 
+service_account.json
+_backup*/
+exports/cotizaciones/*.pdf
+exports/reportes/*.pdf 
