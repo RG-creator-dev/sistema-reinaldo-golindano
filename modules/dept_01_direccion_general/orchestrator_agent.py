@@ -220,8 +220,9 @@ class OrchestratorAgent(BaseAgent):
             b2b_agent = B2BMarketingAgent()
             self.register_agent("b2b_marketing", b2b_agent)
 
-        app_logger.info(f"Director General activando Orquestador B2B de forma desatendida (Filtro: {cat_filtro or 'Rotación Automática'})...")
-        res = b2b_agent.generar_lote_semanal(categoria_filtro=cat_filtro)
+        fecha_ref = payload.get("fecha_referencia") or payload.get("fecha_domingo")
+        app_logger.info(f"Director General activando Orquestador B2B de forma desatendida (Filtro: {cat_filtro or 'Rotación Automática'}, Ref: {fecha_ref or 'VET Actual'})...")
+        res = b2b_agent.generar_lote_semanal(categoria_filtro=cat_filtro, fecha_referencia=fecha_ref)
 
         if res.success:
             self.emit_event("executive_b2b_campaign_triggered", {

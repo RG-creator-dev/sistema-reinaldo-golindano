@@ -9,7 +9,9 @@ Descripción: Servidor Web Flask para Render con soporte para Health Check
 """
 
 import os
+import sys
 import json
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone, timedelta
@@ -30,6 +32,78 @@ VENEZUELA_TZ = timezone(timedelta(hours=-4))
 accounting_agent = AccountingAgent()
 web_scraper = GlobalWebScraper()
 supply_agent = SupplyAuditAgent(web_scraper=web_scraper)
+
+
+# =============================================================================
+# BLOQUEO CROSS-PROCESS Y CROSS-THREAD PARA EL SCHEDULER (Render / Linux / Windows)
+# =============================================================================
+
+class SchedulerProcessLock:
+    """
+    Bloqueo a nivel de sistema operativo (cross-process y cross-thread)
+    utilizando fcntl en Linux/Render (/tmp/b2b_scheduler.lock) y msvcrt en Windows.
+    Garantiza que una única instancia de background_director_scheduler
+    pueda ejecutarse globalmente entre todos los procesos y workers.
+    """
+    _lock_handle = None
+    _is_locked = False
+    _thread_lock = threading.Lock()
+
+    @classmethod
+    def get_lock_path(cls) -> str:
+        if os.path.exists("/tmp"):
+            return "/tmp/b2b_scheduler.lock"
+        return os.path.join(tempfile.gettempdir(), "b2b_scheduler.lock")
+
+    @classmethod
+    def acquire(cls) -> bool:
+        with cls._thread_lock:
+            if cls._is_locked:
+                return True
+            lock_path = cls.get_lock_path()
+            try:
+                os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+                cls._lock_handle = open(lock_path, "a+")
+                if sys.platform != "win32":
+                    import fcntl
+                    fcntl.flock(cls._lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    import msvcrt
+                    cls._lock_handle.seek(0)
+                    msvcrt.locking(cls._lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+                cls._lock_handle.seek(0)
+                cls._lock_handle.truncate()
+                cls._lock_handle.write(f"PID: {os.getpid()} | Started: {datetime.now(VENEZUELA_TZ).isoformat()}\n")
+                cls._lock_handle.flush()
+                cls._is_locked = True
+                app_logger.info(f"[KeepAlive Lock] Candado exclusivo adquirido en '{lock_path}' (PID {os.getpid()}). Scheduler autorizado.")
+                return True
+            except (IOError, OSError) as e:
+                cls._is_locked = False
+                app_logger.warning(
+                    f"[KeepAlive Lock] Candado bloqueado en '{lock_path}' ({e}). "
+                    f"Otra instancia (PID u otro worker) ya está ejecutando background_director_scheduler. "
+                    f"Este proceso NO lanzará un segundo hilo."
+                )
+                return False
+
+    @classmethod
+    def release(cls):
+        with cls._thread_lock:
+            if cls._is_locked and cls._lock_handle:
+                try:
+                    if sys.platform != "win32":
+                        import fcntl
+                        fcntl.flock(cls._lock_handle.fileno(), fcntl.LOCK_UN)
+                    else:
+                        import msvcrt
+                        cls._lock_handle.seek(0)
+                        msvcrt.locking(cls._lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    cls._lock_handle.close()
+                except Exception:
+                    pass
+                cls._is_locked = False
 
 
 def background_director_scheduler():
@@ -81,14 +155,41 @@ def background_director_scheduler():
 
 
 # =============================================================================
-# LANZAR EL HILO AUTOMÁTICAMENTE AL ARRANCAR EL SERVIDOR (Render / Gunicorn)
+# LANZAR EL HILO DE FORMA PROTEGIDA Y CONTROLADA (Single Instance)
 # =============================================================================
-try:
-    scheduler_thread = threading.Thread(target=background_director_scheduler, daemon=True, name="DirectorGeneralThread")
-    scheduler_thread.start()
-    app_logger.info("[KeepAlive] Hilo autónomo del Director General lanzado en segundo plano con éxito.")
-except Exception as e:
-    app_logger.error(f"[KeepAlive] No se pudo iniciar el hilo secundario: {e}")
+_scheduler_started = False
+_scheduler_thread_ref = None
+
+def start_director_scheduler() -> bool:
+    """
+    Inicia el hilo monitor de Dirección General solo si este proceso
+    obtiene el bloqueo exclusivo a nivel de sistema operativo (/tmp/b2b_scheduler.lock).
+    """
+    global _scheduler_started, _scheduler_thread_ref
+    if _scheduler_started:
+        return True
+
+    if not SchedulerProcessLock.acquire():
+        app_logger.info("[Director General] Hilo autónomo omitido en este proceso: ya se encuentra activo en otra instancia o worker.")
+        return False
+
+    try:
+        _scheduler_thread_ref = threading.Thread(
+            target=background_director_scheduler,
+            daemon=True,
+            name="DirectorGeneralThread"
+        )
+        _scheduler_thread_ref.start()
+        _scheduler_started = True
+        app_logger.info("[KeepAlive] Hilo autónomo del Director General lanzado en segundo plano con éxito.")
+        return True
+    except Exception as e:
+        app_logger.error(f"[KeepAlive] No se pudo iniciar el hilo secundario: {e}")
+        SchedulerProcessLock.release()
+        return False
+
+# Intento de arranque protegido: solo se activará si este proceso obtiene el lock
+start_director_scheduler()
 
 
 def _read_json_safe(path: str):
@@ -459,6 +560,7 @@ def view_procura_panel():
 
 def run_server():
     """Ejecuta el servidor web Flask en el puerto asignado por Render ($PORT)."""
+    start_director_scheduler()
     port = int(os.environ.get("PORT", 10000))
     app_logger.info(f"Levantando servidor Flask de Render en 0.0.0.0:{port}...")
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)

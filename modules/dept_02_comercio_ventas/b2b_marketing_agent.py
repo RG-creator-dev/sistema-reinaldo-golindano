@@ -246,10 +246,11 @@ class B2BMarketingAgent(BaseAgent):
     def verificar_duplicidad_semanal(self, sheet, fechas_objetivo: List[str], ids_objetivo: List[int] = None) -> tuple[bool, str]:
         """
         Revisa la hoja de Google Sheets para evitar duplicados.
-        Valida por:
-        1. Coincidencia exacta de Fecha_Programada (col E)
-        2. Semana ISO calendario
-        3. ID_Post ya existente en columna A (anti-reintento de Make)
+        Valida rigurosamente por:
+        1. Coincidencia de ID_Post en columna A (anti-reintento)
+        2. Coincidencia exacta de cualquiera de las fechas objetivo en columna E
+        3. Pertenencia a la misma semana ISO calendario de cualquiera de las fechas objetivo
+        Si existe aunque sea una sola coincidencia, aborta de raíz el lote completo.
         """
         try:
             # Validación por ID_Post (columna A) - previene reintentos de webhook
@@ -264,28 +265,21 @@ class B2BMarketingAgent(BaseAgent):
                 if ids_repetidos:
                     return True, f"Los ID_Post {ids_repetidos} ya existen en la hoja. Operación abortada para evitar duplicados."
 
-            # Validación por fecha exacta (columna E)
+            # Validación por Fecha_Programada (columna E)
             columna_e = sheet.col_values(5)
             if not columna_e or len(columna_e) <= 1:
                 return False, ""
 
-            fechas_registradas = [f.strip() for f in columna_e[1:] if f and f.strip()]
+            fechas_registradas = [f.strip()[:10] for f in columna_e[1:] if f and f.strip()]
             if not fechas_registradas:
                 return False, ""
 
-            fechas_repetidas = [f for f in fechas_objetivo if f in fechas_registradas]
+            # 1. Coincidencia exacta con alguna de las fechas objetivo (Lunes, Miércoles, Viernes)
+            fechas_repetidas = [f[:10] for f in fechas_objetivo if f[:10] in fechas_registradas]
             if fechas_repetidas:
                 return True, f"Ya existen registros con las fechas exactas: {', '.join(fechas_repetidas)}"
 
-            # Validación por semana ISO
-            semanas_registradas = set()
-            for f_str in fechas_registradas:
-                try:
-                    dt = datetime.datetime.strptime(f_str[:10], "%Y-%m-%d").date()
-                    semanas_registradas.add(dt.isocalendar()[:2])
-                except Exception:
-                    continue
-
+            # 2. Coincidencia por semana ISO calendario
             semanas_objetivo = set()
             for f_str in fechas_objetivo:
                 try:
@@ -294,19 +288,24 @@ class B2BMarketingAgent(BaseAgent):
                 except Exception:
                     continue
 
+            semanas_registradas = set()
+            for f_str in fechas_registradas:
+                try:
+                    dt = datetime.datetime.strptime(f_str[:10], "%Y-%m-%d").date()
+                    semanas_registradas.add(dt.isocalendar()[:2])
+                except Exception:
+                    continue
+
             coincidencia_semanas = semanas_objetivo.intersection(semanas_registradas)
             if coincidencia_semanas:
                 detalle_sem = ", ".join([f"Semana {s[1]} de {s[0]}" for s in coincidencia_semanas])
-                return True, f"Ya existen publicaciones registradas para la(s) semana(s): {detalle_sem}"
-
-            semana_hoy = datetime.date.today().isocalendar()[:2]
-            if semana_hoy in semanas_registradas and semana_hoy in semanas_objetivo:
-                return True, f"Ya existen publicaciones registradas para la semana actual (Semana {semana_hoy[1]} de {semana_hoy[0]})"
+                return True, f"Ya existen publicaciones registradas para la(s) misma(s) semana(s) ISO: {detalle_sem}"
 
             return False, ""
         except Exception as e:
-            app_logger.warning(f"[B2B] Error durante la comprobación de duplicidad en Sheets: {e}")
-            return False, ""
+            app_logger.error(f"[B2B] Error al verificar duplicidad en Sheets: {e}")
+            # Política de seguridad Fail-Closed: ante fallo de red o lectura, no arriesgar duplicación
+            return True, f"Error al verificar duplicidad en Google Sheets ({str(e)}). Operación abortada por seguridad."
 
     def seleccionar_foto_real(self, categoria: str) -> Optional[str]:
         """Selecciona una fotografía real de la subcarpeta correspondiente interna (compatible Linux/Windows)."""
@@ -396,18 +395,60 @@ class B2BMarketingAgent(BaseAgent):
         )
         return copy_truncado + firma
 
-    def calcular_proximas_fechas_l_m_v(self, cantidad: int = 3) -> List[str]:
-        """Calcula las próximas fechas para Lunes, Miércoles y Viernes."""
-        fechas = []
-        hoy = datetime.date.today()
-        dias_objetivo = [0, 2, 4]
-        contador = 1
-        while len(fechas) < cantidad:
-            dia = hoy + datetime.timedelta(days=contador)
-            if dia.weekday() in dias_objetivo:
-                fechas.append(dia.strftime("%Y-%m-%d"))
-            contador += 1
-        return fechas
+    def calcular_proximas_fechas_l_m_v(self, fecha_referencia: Optional[Any] = None) -> List[str]:
+        """
+        Calcula las 3 fechas de publicación para el lote semanal B2B basándose en el domingo
+        de ejecución en la zona horaria oficial de Venezuela (VET / UTC-4).
+        
+        Orden cronológico estricto de la semana de publicación:
+          1. Lunes siguiente    (+1 día desde el domingo base)
+          2. Miércoles siguiente (+3 días desde el domingo base)
+          3. Viernes siguiente  (+5 días desde el domingo base)
+        """
+        VENEZUELA_TZ = datetime.timezone(datetime.timedelta(hours=-4))
+
+        if fecha_referencia is not None:
+            if isinstance(fecha_referencia, str):
+                base_dt = datetime.datetime.strptime(fecha_referencia[:10], "%Y-%m-%d").date()
+            elif isinstance(fecha_referencia, datetime.datetime):
+                base_dt = fecha_referencia.date()
+            else:
+                base_dt = fecha_referencia
+        else:
+            ahora_vet = datetime.datetime.now(VENEZUELA_TZ)
+            base_dt = ahora_vet.date()
+
+        # Determinar el domingo base:
+        # En la rutina automática (ejecutada los domingos a las 14:15 VET), base_dt.weekday() es 6 (domingo).
+        # Si se ejecuta fuera de domingo (pruebas manuales, disparos forzados o reintentos):
+        if base_dt.weekday() == 6:
+            domingo_base = base_dt
+        elif base_dt.weekday() < 3:
+            # Lunes (0), Martes (1) o Miércoles (2): vincula a la tríada iniciada el domingo inmediato anterior
+            domingo_base = base_dt - datetime.timedelta(days=base_dt.weekday() + 1)
+        else:
+            # Jueves (3), Viernes (4) o Sábado (5): vincula al domingo que abre la semana entrante
+            domingo_base = base_dt + datetime.timedelta(days=(6 - base_dt.weekday()))
+
+        # Fechas exactas en orden cronológico estricto (+1, +3, +5 días)
+        lunes = domingo_base + datetime.timedelta(days=1)
+        miercoles = domingo_base + datetime.timedelta(days=3)
+        viernes = domingo_base + datetime.timedelta(days=5)
+
+        fechas_ordenadas = [
+            lunes.strftime("%Y-%m-%d"),
+            miercoles.strftime("%Y-%m-%d"),
+            viernes.strftime("%Y-%m-%d"),
+        ]
+
+        app_logger.info(
+            f"[B2B Fechas VET] Domingo base: {domingo_base.strftime('%Y-%m-%d')} | "
+            f"1) Lunes: {fechas_ordenadas[0]} (+1d) | "
+            f"2) Miércoles: {fechas_ordenadas[1]} (+3d) | "
+            f"3) Viernes: {fechas_ordenadas[2]} (+5d)"
+        )
+
+        return fechas_ordenadas
 
     def _construir_prompt_corporativo(self, tema: dict, historial_titulos: list) -> str:
         """Construye el prompt de redacción para un tema del banco corporativo."""
@@ -456,7 +497,13 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
             id_inicio = payload.get("siguiente_id", 1)
             historial = payload.get("historial_copys", [])
             categoria = payload.get("categoria_filtro")
-            return self.generar_lote_semanal(id_inicio=id_inicio, historial_copys=historial, categoria_filtro=categoria)
+            fecha_ref = payload.get("fecha_referencia") or payload.get("fecha_domingo")
+            return self.generar_lote_semanal(
+                id_inicio=id_inicio,
+                historial_copys=historial,
+                categoria_filtro=categoria,
+                fecha_referencia=fecha_ref,
+            )
         elif task_type == "generate_campaign_copy":
             tema = payload.get("topic", "Auditoría de flota de impresión en Carabobo")
             canal = payload.get("channel", "WhatsApp / LinkedIn Empresarial")
@@ -471,26 +518,70 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
     # ------------------------------------------------------------------
 
     def generar_lote_semanal(
-        self, id_inicio: int = 1, historial_copys: list = None, categoria_filtro: Optional[str] = None
+        self,
+        id_inicio: int = 1,
+        historial_copys: list = None,
+        categoria_filtro: Optional[str] = None,
+        fecha_referencia: Optional[Any] = None,
     ) -> AgentResponse:
         """
-        Genera 3 publicaciones B2B, sube a ImgBB y hace append_row directo en Google Sheets.
+        Genera 3 publicaciones B2B con blindaje anti-duplicidad:
+        1. Valida duplicidad estricta (por fechas objetivo y semana ISO).
+        2. Escribe de inmediato filas marcador en Google Sheets con estado 'GENERANDO...'.
+        3. Genera copys con Gemini y sube imágenes a ImgBB.
+        4. Actualiza cada fila marcador pasando a 'Pendiente' (o la elimina si falla la generación).
         """
         if historial_copys is None:
             historial_copys = []
 
-        # 1. CONEXIÓN DIRECTA Y RESERVA ATÓMICA DE IDs (con lock anti-race-condition)
+        marcadores_activos = []
+
+        # 1. CONEXIÓN DIRECTA Y RESERVA INMEDIATA DE MARCADORES (con lock anti-race-condition)
         try:
             with B2BMarketingAgent._sheet_lock:
                 sheet = self._conectar_google_sheets()
-                ids_reservados = self._obtener_y_reservar_ids(sheet, cantidad=3)
+                fechas = self.calcular_proximas_fechas_l_m_v(fecha_referencia=fecha_referencia)
+                dias_semana = ["Lunes", "Miércoles", "Viernes"]
+
+                # Validación estricta previa: si cualquier fecha o la semana ISO ya existe, abortar
+                es_duplicado, motivo = self.verificar_duplicidad_semanal(sheet, fechas)
+                if es_duplicado:
+                    msg = f"[B2B Candado Anti-Duplicado] Operación abortada: {motivo}. El lote semanal ya está registrado o en proceso."
+                    app_logger.warning(msg)
+                    return AgentResponse(
+                        success=True,
+                        data=[],
+                        message=msg,
+                    )
+
+                # Obtener IDs correlativos en columna A
+                ids_reservados = self._obtener_y_reservar_ids(sheet, cantidad=len(fechas))
                 id_correlativo = ids_reservados[0]
-                app_logger.info(f"[B2B] Conectado a Google Sheets. IDs reservados: {ids_reservados}")
+
+                # ESCRIBIR DE INMEDIATO LAS FILAS MARCADOR CON ESTADO 'GENERANDO...'
+                # Esto garantiza que cualquier otra ejecución que arranque segundos después vea las fechas ocupadas y aborte.
+                filas_marcador = []
+                for id_p, f_prog in zip(ids_reservados, fechas):
+                    filas_marcador.append([
+                        id_p,                                       # A: ID_Post
+                        "⏳ GENERANDO CONTENIDO CON IA...",         # B: Texto_Publicacion
+                        "https://i.ibb.co/Placeholder/default.jpg", # C: URL_Imagen
+                        "Todas",                                    # D: Plataforma
+                        f_prog,                                     # E: Fecha_Programada
+                        "GENERANDO..."                              # F: Estado
+                    ])
+
+                sheet.append_rows(filas_marcador, value_input_option="USER_ENTERED")
+                marcadores_activos = list(ids_reservados)
+                app_logger.info(
+                    f"[B2B Candado] Marcadores 'GENERANDO...' escritos con éxito en Sheets. "
+                    f"Fechas bloqueadas: {fechas} | IDs: {ids_reservados}"
+                )
         except Exception as e:
-            app_logger.error(f"[B2B] Error conectando a Google Sheets: {e}")
+            app_logger.error(f"[B2B] Error conectando a Google Sheets o registrando marcadores: {e}", exc_info=True)
             return AgentResponse(
                 success=False,
-                message=f"Error de conexión con Google Sheets: {str(e)}"
+                message=f"Error al conectar con Google Sheets o reservar marcadores: {str(e)}"
             )
 
         # Extraer títulos del historial para contexto anti-repetición
@@ -521,96 +612,121 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
                 cantidad=3,
             )
 
-        fechas = self.calcular_proximas_fechas_l_m_v(3)
-        dias_semana = ["Lunes", "Miércoles", "Viernes"]
-
-        # 2. VALIDACIÓN ESTRICTA DE DUPLICIDAD (fechas + IDs) EN GOOGLE SHEETS
-        es_duplicado, motivo = self.verificar_duplicidad_semanal(sheet, fechas, ids_objetivo=ids_reservados)
-        if es_duplicado:
-            msg = f"[B2B] Validación de duplicidad: {motivo}. El proceso se detuvo automáticamente para evitar duplicar filas."
-            app_logger.warning(msg)
-            return AgentResponse(
-                success=True,
-                data=[],
-                message=msg,
-            )
-
         try:
             lote_resultado = []
 
             for i, tema in enumerate(temas_del_lote):
                 id_actual = ids_reservados[i]
                 fecha_actual = fechas[i]
-                
-                prompt = self._construir_prompt_corporativo(tema, historial_titulos)
 
-                copy_text = self.call_gemini(
-                    prompt=prompt,
-                    system_instruction=INSTRUCCION_SISTEMA_B2B,
-                    model_name="gemini-3-flash-preview",
-                )
+                try:
+                    prompt = self._construir_prompt_corporativo(tema, historial_titulos)
 
-                # CAPA 2 DE GARANTÍA: Inyectar firma fiscal independientemente del LLM
-                copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
+                    copy_text = self.call_gemini(
+                        prompt=prompt,
+                        system_instruction=INSTRUCCION_SISTEMA_B2B,
+                        model_name="gemini-3-flash-preview",
+                    )
 
-                primera_linea = copy_text.split("\n")[0].strip()[:100]
-                historial_titulos.append(primera_linea)
+                    # Inyectar firma fiscal obligatoria
+                    copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
+                    primera_linea = copy_text.split("\n")[0].strip()[:100]
+                    historial_titulos.append(primera_linea)
 
-                cat = tema.get("categoria_imagen", "Reparaciones")
-                if categoria_filtro and categoria_filtro in self.MAPEO_CARPETAS:
-                    cat = categoria_filtro
-                foto = self.seleccionar_foto_real(cat)
-                
-                # Subir a ImgBB con reintento si es necesario
-                url_publica_img = None
-                if foto and os.path.exists(foto):
-                    try:
-                        url_publica_img = self.subir_imagen_a_imgbb(foto)
-                    except Exception as img_err:
-                        app_logger.error(f"[B2B] Error subiendo imagen '{foto}' a ImgBB: {img_err}")
+                    cat = tema.get("categoria_imagen", "Reparaciones")
+                    if categoria_filtro and categoria_filtro in self.MAPEO_CARPETAS:
+                        cat = categoria_filtro
+                    foto = self.seleccionar_foto_real(cat)
 
-                # Reintento con imagen de respaldo si la principal falló
-                if not url_publica_img:
-                    foto_alt = self.seleccionar_foto_real("Reparaciones")
-                    if foto_alt and os.path.exists(foto_alt) and foto_alt != foto:
+                    # Subir imagen a ImgBB
+                    url_publica_img = None
+                    if foto and os.path.exists(foto):
                         try:
-                            app_logger.info(f"[B2B] Reintentando subida a ImgBB con foto alternativa: {foto_alt}")
-                            url_publica_img = self.subir_imagen_a_imgbb(foto_alt)
-                            foto = foto_alt
-                        except Exception as e_alt:
-                            app_logger.error(f"[B2B] Error en reintento ImgBB: {e_alt}")
+                            url_publica_img = self.subir_imagen_a_imgbb(foto)
+                        except Exception as img_err:
+                            app_logger.error(f"[B2B] Error subiendo imagen '{foto}' a ImgBB: {img_err}")
 
-                if not url_publica_img:
-                    url_publica_img = "https://i.ibb.co/Placeholder/default.jpg"
-                    app_logger.critical("[B2B] Falló la subida a ImgBB y se usó enlace de emergencia.")
+                    # Reintento con imagen de respaldo si falló la principal
+                    if not url_publica_img:
+                        foto_alt = self.seleccionar_foto_real("Reparaciones")
+                        if foto_alt and os.path.exists(foto_alt) and foto_alt != foto:
+                            try:
+                                app_logger.info(f"[B2B] Reintentando subida a ImgBB con foto alternativa: {foto_alt}")
+                                url_publica_img = self.subir_imagen_a_imgbb(foto_alt)
+                                foto = foto_alt
+                            except Exception as e_alt:
+                                app_logger.error(f"[B2B] Error en reintento ImgBB: {e_alt}")
 
-                wa_link = self.generar_enlace_whatsapp(tema["titulo_sugerido"])
+                    if not url_publica_img:
+                        url_publica_img = "https://i.ibb.co/Placeholder/default.jpg"
+                        app_logger.critical("[B2B] Falló la subida a ImgBB y se usó enlace de emergencia.")
 
-                # ESCRIBIR DIRECTAMENTE EN GOOGLE SHEETS
-                nueva_fila = [
-                    id_actual,              # A: ID_Post
-                    copy_text,              # B: Texto_Publicacion
-                    url_publica_img,        # C: URL_Imagen
-                    "Todas",                # D: Plataforma
-                    fecha_actual,           # E: Fecha_Programada
-                    "Pendiente",            # F: Estado
-                ]
-                sheet.append_row(nueva_fila, value_input_option="USER_ENTERED")
-                app_logger.info(f"[B2B] Fila registrada en Google Sheets para ID {id_actual}")
+                    wa_link = self.generar_enlace_whatsapp(tema["titulo_sugerido"])
 
-                lote_resultado.append({
-                    "fecha_programada":  fecha_actual,
-                    "dia_semana":        dias_semana[i],
-                    "banco_tema_id":     tema["id"],
-                    "pilar":             tema["pilar"],
-                    "titulo_orientativo": tema["titulo_sugerido"],
-                    "categoria":         cat,
-                    "foto_asignada":     os.path.basename(foto) if foto else "Sin foto local",
-                    "ruta_foto":         foto,
-                    "url_imagen":        url_publica_img,
-                    "copy":              copy_text,
-                    "whatsapp_url":      wa_link,
-                })
+                    # ACTUALIZAR ESA MISMA FILA PASANDO DE 'GENERANDO...' A 'Pendiente'
+                    fila_target = None
+                    try:
+                        cell = sheet.find(str(id_actual), in_column=1)
+                        if cell:
+                            fila_target = cell.row
+                    except Exception as fe:
+                        app_logger.warning(f"[B2B] find() falló ({fe}), escaneando columna A...")
+
+                    if fila_target is None:
+                        col_a_vals = sheet.col_values(1)
+                        for r_num, v in enumerate(col_a_vals, start=1):
+                            if str(v).strip() == str(id_actual):
+                                fila_target = r_num
+                                break
+
+                    if fila_target:
+                        sheet.update(
+                            range_name=f"A{fila_target}:F{fila_target}",
+                            values=[[
+                                id_actual,
+                                copy_text,
+                                url_publica_img,
+                                "Todas",
+                                fecha_actual,
+                                "Pendiente"
+                            ]],
+                            value_input_option="USER_ENTERED"
+                        )
+                        app_logger.info(f"[B2B] Fila {fila_target} actualizada exitosamente de 'GENERANDO...' a 'Pendiente' para ID {id_actual}")
+                        if id_actual in marcadores_activos:
+                            marcadores_activos.remove(id_actual)
+                    else:
+                        app_logger.error(f"[B2B] No se encontró la fila marcador para ID {id_actual}. Registrando al final.")
+                        sheet.append_row([id_actual, copy_text, url_publica_img, "Todas", fecha_actual, "Pendiente"], value_input_option="USER_ENTERED")
+                        if id_actual in marcadores_activos:
+                            marcadores_activos.remove(id_actual)
+
+                    lote_resultado.append({
+                        "fecha_programada":   fecha_actual,
+                        "dia_semana":         dias_semana[i],
+                        "banco_tema_id":      tema["id"],
+                        "pilar":              tema["pilar"],
+                        "titulo_orientativo": tema["titulo_sugerido"],
+                        "categoria":          cat,
+                        "foto_asignada":      os.path.basename(foto) if foto else "Sin foto local",
+                        "ruta_foto":          foto,
+                        "url_imagen":         url_publica_img,
+                        "copy":               copy_text,
+                        "whatsapp_url":       wa_link,
+                    })
+
+                except Exception as piece_err:
+                    app_logger.error(f"[B2B] Error generando publicación individual ID {id_actual}: {piece_err}", exc_info=True)
+                    # Elimina el marcador si falla la generación para no dejar datos corruptos
+                    try:
+                        cell = sheet.find(str(id_actual), in_column=1)
+                        if cell:
+                            sheet.delete_rows(cell.row)
+                            app_logger.warning(f"[B2B] Marcador huérfano ID {id_actual} eliminado de fila {cell.row} tras fallo de generación.")
+                            if id_actual in marcadores_activos:
+                                marcadores_activos.remove(id_actual)
+                    except Exception as del_e:
+                        app_logger.error(f"[B2B] Error al intentar eliminar marcador fallido ID {id_actual}: {del_e}")
 
             self.emit_event(
                 "weekly_campaign_generated",
@@ -625,13 +741,22 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
                 success=True,
                 data=lote_resultado,
                 message=(
-                    f"Lote semanal de 3 publicaciones generado y sincronizado "
-                    f"exitosamente con Google Sheets (IDs: {id_correlativo} al {id_correlativo+2} enlaces limpios)."
+                    f"Lote semanal de {len(lote_resultado)} publicaciones generado y sincronizado "
+                    f"exitosamente con Google Sheets (IDs: {id_correlativo} al {id_correlativo+len(lote_resultado)-1} en estado 'Pendiente')."
                 ),
             )
 
         except Exception as e:
-            app_logger.error(f"Error crítico en la generación o registro de campaña B2B: {e}", exc_info=True)
+            app_logger.error(f"Error crítico en la generación de campaña B2B: {e}", exc_info=True)
+            # Limpieza preventiva: eliminar cualquier marcador que haya quedado en 'GENERANDO...'
+            for id_pend in list(marcadores_activos):
+                try:
+                    cell = sheet.find(str(id_pend), in_column=1)
+                    if cell:
+                        sheet.delete_rows(cell.row)
+                        app_logger.info(f"[B2B Limpieza] Marcador ID {id_pend} eliminado de fila {cell.row} tras error crítico.")
+                except Exception:
+                    pass
             return AgentResponse(
                 success=False,
                 message=f"Error durante el proceso: {str(e)}",
@@ -639,9 +764,10 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
 
     def purgar_duplicados_en_sheet(self, sheet=None) -> Dict[str, Any]:
         """
-        Elimina filas duplicadas de la hoja basándose en ID_Post (columna A).
-        Mantiene la primera ocurrencia de cada ID y elimina las siguientes.
-        Retorna un dict con el número de filas eliminadas y los IDs afectados.
+        Elimina filas duplicadas de la hoja basándose en ID_Post (columna A)
+        o en Fecha_Programada duplicada (columna E).
+        Mantiene la primera ocurrencia válida y elimina las siguientes.
+        Retorna un dict con el número de filas eliminadas y los índices afectados.
         """
         if sheet is None:
             sheet = self._conectar_google_sheets()
@@ -650,35 +776,50 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
         if len(todas_las_filas) <= 1:
             return {"eliminadas": 0, "ids_afectados": []}
 
-        encabezado = todas_las_filas[0]
         filas_datos = todas_las_filas[1:]
 
-        ids_vistos = {}
-        filas_a_eliminar = []  # índices base-1 (fila real en Sheets)
+        ids_vistos = set()
+        fechas_vistas = set()
+        filas_a_eliminar = set()  # índices base-1 (fila real en Sheets)
 
         for idx, fila in enumerate(filas_datos):
-            id_post = str(fila[0]).strip() if fila else ""
-            if not id_post or not id_post.isdigit():
-                continue
-            id_int = int(id_post)
-            if id_int in ids_vistos:
-                # Esta es una fila duplicada — marcar para eliminar
-                filas_a_eliminar.append(idx + 2)  # +2: encabezado + base-1
-                app_logger.warning(f"[B2B] Duplicado detectado — ID {id_int} en fila {idx + 2}, se eliminará.")
-            else:
-                ids_vistos[id_int] = idx + 2
+            fila_num = idx + 2  # +2: encabezado + base-1
+            id_post = str(fila[0]).strip() if len(fila) > 0 else ""
+            fecha_prog = str(fila[4]).strip()[:10] if len(fila) > 4 else ""
+
+            es_duplicada = False
+
+            # Comprobar ID_Post
+            if id_post and id_post.isdigit():
+                id_int = int(id_post)
+                if id_int in ids_vistos:
+                    es_duplicada = True
+                    app_logger.warning(f"[B2B] Duplicado detectado por ID {id_int} en fila {fila_num}.")
+                else:
+                    ids_vistos.add(id_int)
+
+            # Comprobar Fecha_Programada
+            if fecha_prog and len(fecha_prog) == 10:
+                if fecha_prog in fechas_vistas:
+                    es_duplicada = True
+                    app_logger.warning(f"[B2B] Duplicado detectado por Fecha {fecha_prog} en fila {fila_num}.")
+                else:
+                    fechas_vistas.add(fecha_prog)
+
+            if es_duplicada:
+                filas_a_eliminar.add(fila_num)
 
         # Eliminar en orden inverso para no desplazar índices
-        ids_afectados = []
-        for fila_num in sorted(filas_a_eliminar, reverse=True):
+        filas_eliminadas = []
+        for f_num in sorted(list(filas_a_eliminar), reverse=True):
             try:
-                sheet.delete_rows(fila_num)
-                ids_afectados.append(fila_num)
-                app_logger.info(f"[B2B] Fila duplicada {fila_num} eliminada de Google Sheets.")
+                sheet.delete_rows(f_num)
+                filas_eliminadas.append(f_num)
+                app_logger.info(f"[B2B] Fila duplicada {f_num} eliminada de Google Sheets.")
             except Exception as e:
-                app_logger.error(f"[B2B] Error eliminando fila {fila_num}: {e}")
+                app_logger.error(f"[B2B] Error eliminando fila {f_num}: {e}")
 
-        return {"eliminadas": len(ids_afectados), "ids_afectados": ids_afectados}
+        return {"eliminadas": len(filas_eliminadas), "filas_afectadas": filas_eliminadas}
 
     def generar_copy_especifico(self, tema: str, canal: str) -> AgentResponse:
         prompt = (
