@@ -33,6 +33,13 @@ class SystemConfig:
     MOVEMENTS_FILE = os.path.join(DATA_DIR, "movimientos.json")
     CXC_CXP_FILE = os.path.join(DATA_DIR, "cxc_cxp.json")
     
+    # Bandeja de Documentos Escaneados (Escáner Móvil / Facturación / Retenciones)
+    SCANS_BASE_DIR = os.path.join(DATA_DIR, "scans_inbox")
+    SCANS_PENDIENTES_DIR = os.path.join(SCANS_BASE_DIR, "01_pendientes")
+    SCANS_PROCESADOS_DIR = os.path.join(SCANS_BASE_DIR, "02_procesados")
+    SCANS_ARCHIVADOS_DIR = os.path.join(SCANS_BASE_DIR, "03_archivados")
+    SCANS_HISTORY_FILE = os.path.join(DATA_DIR, "scans_history.json")
+    
     # Rutas de Recursos de Publicidad B2B (Interna del proyecto para Render y Local)
     PUBLICIDAD_DIR = os.path.join(BASE_DIR, "publicidad")
     _DEFAULT_PUB_DIR = PUBLICIDAD_DIR if os.path.exists(PUBLICIDAD_DIR) else (
@@ -72,6 +79,10 @@ class SystemConfig:
     RENDER_SYNC_TOKEN = os.getenv("RENDER_SYNC_TOKEN", "inversiones_reinaldo_golindano_sync_key")
     AUTO_SYNC_ON_STARTUP = os.getenv("AUTO_SYNC_ON_STARTUP", "True").lower() in ("true", "1", "t")
 
+    # Google Sheets Oficiales
+    CLIENTES_SPREADSHEET_ID = os.getenv("CLIENTES_SPREADSHEET_ID", "1BN-Xsd5VhUiR6kP6C2FIq7opBOg3aOR0UF9QSDbDM2A")
+    HOJA_CLIENTES_DEFAULT = os.getenv("HOJA_CLIENTES_DEFAULT", "Lista de Clientes")
+
     # Control de Instancia de Telegram Bot (False por defecto para evitar Conflicto 409 con Render)
     ENABLE_LOCAL_TELEGRAM_POLLING = os.getenv("ENABLE_LOCAL_TELEGRAM_POLLING", "False").lower() in ("true", "1", "t")
 
@@ -79,11 +90,17 @@ class SystemConfig:
     @classmethod
     def ensure_directories(cls):
         """Crea todos los directorios necesarios y archivos de base de datos vacíos si no existen."""
-        for directory in [cls.DATA_DIR, cls.EXPORTS_DIR, cls.QUOTES_DIR, cls.REPORTS_DIR, cls.LOGS_DIR]:
+        for directory in [
+            cls.DATA_DIR, cls.EXPORTS_DIR, cls.QUOTES_DIR, cls.REPORTS_DIR, cls.LOGS_DIR,
+            cls.SCANS_BASE_DIR, cls.SCANS_PENDIENTES_DIR, cls.SCANS_PROCESADOS_DIR, cls.SCANS_ARCHIVADOS_DIR
+        ]:
             os.makedirs(directory, exist_ok=True)
             
         # Asegurar archivos JSON vacíos sin datos basura
-        for file_path in [cls.QUOTES_FILE, cls.LEDGER_FILE, cls.FINANCES_FILE, cls.PURCHASES_FILE, cls.WORKSHOP_FILE, cls.MOVEMENTS_FILE, cls.CXC_CXP_FILE]:
+        for file_path in [
+            cls.QUOTES_FILE, cls.LEDGER_FILE, cls.FINANCES_FILE, cls.PURCHASES_FILE,
+            cls.WORKSHOP_FILE, cls.MOVEMENTS_FILE, cls.CXC_CXP_FILE, cls.SCANS_HISTORY_FILE
+        ]:
             if not os.path.exists(file_path):
                 with open(file_path, "w", encoding="utf-8") as f:
                     f.write("[]")

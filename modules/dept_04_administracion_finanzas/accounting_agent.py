@@ -12,6 +12,7 @@ Descripción: Agente Administrador y Contable con gestión de Saldo Inicial,
 import csv
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
@@ -24,6 +25,7 @@ from modules.dept_04_administracion_finanzas.payment_gateways import (
     PaymentGatewayManager,
     BCVExchangeRateProvider
 )
+from modules.dept_04_administracion_finanzas.document_scanner_engine import normalizar_rif
 
 # Zona horaria oficial de Venezuela: UTC-4 permanente
 VENEZUELA_TZ = timezone(timedelta(hours=-4))
@@ -621,6 +623,16 @@ class AccountingAgent(BaseAgent):
             return self.get_cxc_cxp_summary()
         elif task_type == "delete_cxc_cxp":
             return self.delete_cxc_cxp(payload)
+        elif task_type == "procesar_camino_1":
+            return self.procesar_camino_1_factura_pago_previo(payload)
+        elif task_type == "procesar_camino_2":
+            return self.procesar_camino_2_factura_credito_cxc(payload)
+        elif task_type == "liquidar_cobro_factura_cxc":
+            return self.liquidar_cobro_factura_cxc(payload)
+        elif task_type == "procesar_camino_3":
+            return self.procesar_camino_3_venta_directa_retencion(payload)
+        elif task_type == "procesar_camino_4":
+            return self.procesar_camino_4_retencion_tardia(payload)
         else:
             return AgentResponse(
                 success=False,
@@ -1240,3 +1252,502 @@ Devuelve ÚNICAMENTE un JSON válido sin texto adicional ni bloques de markdown.
             self._save_cxc_cxp(items)
             return AgentResponse(success=True, message=f"Registro {rec_id} eliminado exitosamente.")
         return AgentResponse(success=False, message=f"No se encontró el registro {rec_id}.")
+
+    # ─── Flujos Administrativos de Ingesta y Facturación (Caminos 1 al 4) ─────
+
+    def get_fiscal_agent(self) -> Any:
+        """Obtiene una instancia del Agente Fiscal SENIAT con lazy-loading."""
+        if not hasattr(self, "_fiscal_agent") or self._fiscal_agent is None:
+            from modules.dept_04_administracion_finanzas.seniat_fiscal_agent import SeniatFiscalAgent
+            self._fiscal_agent = SeniatFiscalAgent()
+        return self._fiscal_agent
+
+    def procesar_camino_1_factura_pago_previo(self, payload: Dict[str, Any]) -> AgentResponse:
+        """
+        Camino 1: Presupuesto -> Pago previo registrado en Libro Mayor -> Factura posterior escaneada.
+        Cruza la factura manual con el ingreso bancario previo para evitar duplicar el ingreso en caja,
+        asienta la factura en el Libro de Ventas bimoneda y sincroniza el cliente en 'Lista de Clientes'.
+
+        Validación estricta anti-falsos positivos:
+        Valida coincidencia por cliente / RIF Y por monto aproximado (+/- 1.5 USD) para asegurar
+        que montos similares entre clientes distintos no se crucen erróneamente.
+        """
+        n_factura = str(payload.get("n_factura", "")).strip()
+        n_control = str(payload.get("n_control", "")).strip()
+        cliente = str(payload.get("cliente", "")).strip()
+        rif_cliente = normalizar_rif(payload.get("rif_cliente", ""))
+        monto_usd = float(payload.get("monto_total_usd", 0.0))
+        fecha_emision = str(payload.get("fecha_emision") or self.get_venezuela_now().strftime("%Y-%m-%d"))[:10]
+        id_trx_previa = str(payload.get("id_transaccion_previa", "")).strip()
+        observaciones = str(payload.get("observaciones", "")).strip()
+        es_agente_ret = payload.get("es_agente_retencion", False)
+
+        if not n_factura:
+            return AgentResponse(success=False, message="N° de Factura es obligatorio.")
+        if not cliente:
+            return AgentResponse(success=False, message="Nombre de Cliente es obligatorio.")
+        if monto_usd <= 0:
+            return AgentResponse(success=False, message="Monto USD debe ser mayor a 0.")
+
+        # 1. Buscar y cruzar en ledger.json
+        ledger = self._load_ledger()
+        matched_trx = None
+        matched_idx = None
+
+        if id_trx_previa:
+            for idx, trx in enumerate(ledger):
+                if trx.get("id") == id_trx_previa:
+                    matched_trx = trx
+                    matched_idx = idx
+                    break
+        else:
+            # Búsqueda estricta por RIF o Cliente + Monto aproximado
+            client_keywords = [w.lower() for w in re.findall(r"\b\w{4,}\b", cliente)]
+
+            for idx, trx in enumerate(ledger):
+                if trx.get("type") != "Ingreso":
+                    continue
+                if trx.get("facturado") is True and trx.get("n_factura") and trx.get("n_factura") != n_factura:
+                    continue
+
+                trx_usd = float(trx.get("amount_usd", 0.0))
+                # Tolerancia de monto +/- 1.5 USD
+                if abs(trx_usd - monto_usd) > 1.5:
+                    continue
+
+                # Validar coincidencia de Cliente / RIF
+                trx_desc = str(trx.get("description", "")).lower()
+                trx_ref = str(trx.get("ref_code", "")).lower()
+
+                rif_match = (rif_cliente != "N/A" and (rif_cliente.lower() in trx_desc or rif_cliente.lower() in trx_ref))
+                nombre_match = any(kw in trx_desc for kw in client_keywords) if client_keywords else (cliente.lower() in trx_desc)
+
+                if rif_match or nombre_match:
+                    matched_trx = trx
+                    matched_idx = idx
+                    break
+
+        trx_cruzada_id = None
+        if matched_trx is not None and matched_idx is not None:
+            ledger[matched_idx]["n_factura"] = n_factura
+            ledger[matched_idx]["facturado"] = True
+            ledger[matched_idx]["factura_fecha"] = fecha_emision
+            ledger[matched_idx]["factura_cruce"] = "Camino 1: Pago Previo Cruzado"
+            self._save_ledger(ledger)
+            trx_cruzada_id = matched_trx.get("id")
+            app_logger.info(f"[Camino 1] Factura {n_factura} cruzada exitosamente con ingreso previo {trx_cruzada_id}.")
+        else:
+            app_logger.warning(f"[Camino 1] No se encontró ingreso previo exacto para factura {n_factura} ({cliente}, ${monto_usd}).")
+
+        # 2. Registrar en Libro de Ventas oficial
+        fiscal_agent = self.get_fiscal_agent()
+        obs_fiscal = f"Pago previo cruzado con TRX {trx_cruzada_id}. {observaciones}".strip() if trx_cruzada_id else f"Pago previo no cruzado automáticamente en ledger. {observaciones}".strip()
+
+        venta_payload = {
+            "fecha_emision": fecha_emision,
+            "n_factura": n_factura,
+            "n_control": n_control,
+            "cliente": cliente,
+            "rif_cliente": rif_cliente,
+            "monto_total_usd": monto_usd,
+            "es_agente_retencion": es_agente_ret,
+            "estado_pago": "Cobrado (Pago Previo)",
+            "fecha_cobro": matched_trx.get("date", fecha_emision)[:10] if matched_trx else fecha_emision,
+            "observaciones": obs_fiscal
+        }
+        res_venta = fiscal_agent.registrar_factura_venta(venta_payload)
+
+        # 3. Sincronizar en Google Sheets 'Lista de Clientes'
+        cliente_payload = {
+            "nombre": cliente,
+            "rif": rif_cliente,
+            "direccion": payload.get("direccion", ""),
+            "telefono": payload.get("telefono", ""),
+            "contacto": payload.get("contacto", ""),
+            "categoria": payload.get("categoria", "Empresarial"),
+            "ultima_facturacion": fecha_emision
+        }
+        res_cliente = fiscal_agent.sincronizar_cliente_en_sheets(cliente_payload)
+
+        return AgentResponse(
+            success=res_venta.success,
+            data={
+                "camino": 1,
+                "n_factura": n_factura,
+                "cliente": cliente,
+                "rif_cliente": rif_cliente,
+                "monto_usd": monto_usd,
+                "trx_previa_id": trx_cruzada_id,
+                "cruce_exitoso": bool(trx_cruzada_id),
+                "libro_ventas": res_venta.data if res_venta.success else None,
+                "sincronizacion_cliente": res_cliente.data if res_cliente.success else None
+            },
+            message=(
+                f"[Camino 1] Factura {n_factura} procesada. "
+                f"{'Cruzada con ingreso previo ' + trx_cruzada_id if trx_cruzada_id else 'Sin cruce de ledger'}. "
+                f"Cliente sincronizado en Google Sheets."
+            )
+        )
+
+    def procesar_camino_2_factura_credito_cxc(self, payload: Dict[str, Any]) -> AgentResponse:
+        """
+        Camino 2: Presupuesto aprobado -> Factura manual emitida a crédito -> Cobro posterior.
+        Registra la factura en el Libro de Ventas con Estado_Pago='Crédito / Por Cobrar',
+        asienta la cuenta por cobrar en cxc_cxp.json con estado 'Pendiente', y sincroniza
+        el cliente en 'Lista de Clientes'. No asienta ingreso en Libro Mayor hasta que se cobre.
+        """
+        n_factura = str(payload.get("n_factura", "")).strip()
+        n_control = str(payload.get("n_control", "")).strip()
+        cliente = str(payload.get("cliente", "")).strip()
+        rif_cliente = normalizar_rif(payload.get("rif_cliente", ""))
+        monto_usd = float(payload.get("monto_total_usd", 0.0))
+        fecha_emision = str(payload.get("fecha_emision") or self.get_venezuela_now().strftime("%Y-%m-%d"))[:10]
+        fecha_vencimiento = str(payload.get("fecha_vencimiento") or "")[:10]
+        observaciones = str(payload.get("observaciones", "")).strip()
+        es_agente_ret = payload.get("es_agente_retencion", False)
+
+        if not n_factura:
+            return AgentResponse(success=False, message="N° de Factura es obligatorio.")
+        if not cliente:
+            return AgentResponse(success=False, message="Nombre de Cliente es obligatorio.")
+        if monto_usd <= 0:
+            return AgentResponse(success=False, message="Monto USD debe ser mayor a 0.")
+
+        # 1. Registrar en Libro de Ventas
+        fiscal_agent = self.get_fiscal_agent()
+        venta_payload = {
+            "fecha_emision": fecha_emision,
+            "n_factura": n_factura,
+            "n_control": n_control,
+            "cliente": cliente,
+            "rif_cliente": rif_cliente,
+            "monto_total_usd": monto_usd,
+            "es_agente_retencion": es_agente_ret,
+            "estado_pago": "Crédito / Por Cobrar",
+            "fecha_cobro": "",
+            "observaciones": f"Venta a crédito. {observaciones}".strip()
+        }
+        res_venta = fiscal_agent.registrar_factura_venta(venta_payload)
+
+        # 2. Registrar en Cuentas por Cobrar (cxc_cxp.json)
+        cxc_payload = {
+            "type": "CxC",
+            "entity_name": cliente,
+            "concept": f"Factura N° {n_factura} (Control {n_control}) - RIF: {rif_cliente}",
+            "amount_usd": monto_usd,
+            "issue_date": fecha_emision,
+            "due_date": fecha_vencimiento or fecha_emision,
+            "status": "Pendiente",
+            "notes": f"Factura {n_factura} registrada bajo Camino 2. {observaciones}".strip()
+        }
+        res_cxc = self.record_cxc_cxp(cxc_payload)
+
+        # 3. Sincronizar en Google Sheets 'Lista de Clientes'
+        cliente_payload = {
+            "nombre": cliente,
+            "rif": rif_cliente,
+            "direccion": payload.get("direccion", ""),
+            "telefono": payload.get("telefono", ""),
+            "contacto": payload.get("contacto", ""),
+            "categoria": payload.get("categoria", "Empresarial"),
+            "ultima_facturacion": fecha_emision
+        }
+        res_cliente = fiscal_agent.sincronizar_cliente_en_sheets(cliente_payload)
+
+        return AgentResponse(
+            success=res_venta.success and res_cxc.success,
+            data={
+                "camino": 2,
+                "n_factura": n_factura,
+                "cliente": cliente,
+                "rif_cliente": rif_cliente,
+                "monto_usd": monto_usd,
+                "cxc_id": res_cxc.data.get("id") if res_cxc.success else None,
+                "libro_ventas": res_venta.data if res_venta.success else None,
+                "sincronizacion_cliente": res_cliente.data if res_cliente.success else None
+            },
+            message=(
+                f"[Camino 2] Factura a crédito {n_factura} registrada. "
+                f"Cuenta por Cobrar creada (ID: {res_cxc.data.get('id') if res_cxc.success else 'Error'}). "
+                f"Cliente sincronizado en Google Sheets."
+            )
+        )
+
+    def liquidar_cobro_factura_cxc(self, payload: Dict[str, Any]) -> AgentResponse:
+        """
+        Liquida el cobro posterior de una factura registrada previamente en CxC (Camino 2).
+        Actualiza CxC a 'Pagado', registra el ingreso bancario en Libro Mayor y
+        actualiza el Libro de Ventas en Google Sheets pasando Estado_Pago a 'Cobrado'.
+        """
+        n_factura = str(payload.get("n_factura", "")).strip()
+        if not n_factura:
+            return AgentResponse(success=False, message="N° de Factura es obligatorio.")
+
+        payment_method = payload.get("payment_method", "Transferencia / Pago Móvil")
+        ref_bancaria = payload.get("ref_code", "")
+        fecha_cobro = str(payload.get("fecha_cobro") or self.get_venezuela_now().strftime("%Y-%m-%d"))[:10]
+
+        items = self._load_cxc_cxp()
+        target_item = None
+        for it in items:
+            concept = str(it.get("concept", "")).lower()
+            notes = str(it.get("notes", "")).lower()
+            if f"factura n° {n_factura.lower()}" in concept or f"factura {n_factura.lower()}" in notes or f"n° {n_factura.lower()}" in concept:
+                target_item = it
+                break
+
+        if not target_item:
+            return AgentResponse(success=False, message=f"No se encontró CxC pendiente para Factura N° {n_factura}.")
+
+        # Liquidar en CxC
+        res_settle = self.settle_cxc_cxp({
+            "cxc_cxp_id": target_item["id"],
+            "payment_method": payment_method,
+            "ref_code": ref_bancaria or f"Cobro Factura {n_factura}",
+            "category": "Ventas / Facturación"
+        })
+
+        # Actualizar en Libro de Ventas en Sheets
+        fiscal_agent = self.get_fiscal_agent()
+        fiscal_agent.actualizar_estado_factura_en_libro_ventas(
+            n_factura=n_factura,
+            nuevo_estado="Cobrado",
+            fecha_cobro=fecha_cobro
+        )
+
+        return AgentResponse(
+            success=res_settle.success,
+            data=res_settle.data,
+            message=f"Factura N° {n_factura} cobrada y liquidada exitosamente en CxC, Libro Mayor y Libro de Ventas."
+        )
+
+    def procesar_camino_3_venta_directa_retencion(self, payload: Dict[str, Any]) -> AgentResponse:
+        """
+        Camino 3: Trabajo directo / mostrador -> Factura + Retención inmediata (o sin retención).
+        Registra la factura en Libro de Ventas, vincula retención si existe, asienta el ingreso neto
+        real en el Libro Mayor (evitando distorsión de caja) y sincroniza el cliente en 'Lista de Clientes'.
+        """
+        n_factura = str(payload.get("n_factura", "")).strip()
+        n_control = str(payload.get("n_control", "")).strip()
+        cliente = str(payload.get("cliente", "")).strip()
+        rif_cliente = normalizar_rif(payload.get("rif_cliente", ""))
+        monto_usd = float(payload.get("monto_total_usd", 0.0))
+        fecha_emision = str(payload.get("fecha_emision") or self.get_venezuela_now().strftime("%Y-%m-%d"))[:10]
+        payment_method = payload.get("payment_method", "Transferencia / Pago Móvil")
+        observaciones = str(payload.get("observaciones", "")).strip()
+        es_agente_ret = payload.get("es_agente_retencion", False)
+        ret_inmediata = payload.get("retencion_inmediata")
+
+        if not n_factura:
+            return AgentResponse(success=False, message="N° de Factura es obligatorio.")
+        if not cliente:
+            return AgentResponse(success=False, message="Nombre de Cliente es obligatorio.")
+        if monto_usd <= 0:
+            return AgentResponse(success=False, message="Monto USD debe ser mayor a 0.")
+
+        bcv_data = BCVExchangeRateProvider.get_official_rate()
+        tasa_bcv = float(bcv_data.get("rate", SystemConfig.DEFAULT_BCV_RATE))
+        total_bs = round(monto_usd * tasa_bcv, 2)
+
+        fiscal_agent = self.get_fiscal_agent()
+
+        # Determinar si hay retención inmediata
+        tiene_retencion = bool(ret_inmediata or es_agente_ret)
+        ret_res_data = None
+        monto_retenido_bs = 0.0
+        neto_bs = total_bs
+        neto_usd = monto_usd
+
+        # 1. Registrar Factura en Libro de Ventas
+        estado_pago = "Cobrado (Con Retención)" if tiene_retencion else "Cobrado"
+        venta_payload = {
+            "fecha_emision": fecha_emision,
+            "n_factura": n_factura,
+            "n_control": n_control,
+            "cliente": cliente,
+            "rif_cliente": rif_cliente,
+            "monto_total_usd": monto_usd,
+            "es_agente_retencion": tiene_retencion,
+            "estado_pago": estado_pago,
+            "fecha_cobro": fecha_emision,
+            "observaciones": observaciones
+        }
+        res_venta = fiscal_agent.registrar_factura_venta(venta_payload)
+
+        # 2. Registrar Retención de IVA si aplica
+        if tiene_retencion:
+            ret_dict = ret_inmediata if isinstance(ret_inmediata, dict) else {}
+            pct_ret_str = str(ret_dict.get("pct_retencion_iva", "75%"))
+            n_comp = str(ret_dict.get("n_comprobante_retencion", "")).strip()
+            ret_payload = {
+                "n_factura_vinculada": n_factura,
+                "rif_agente_retencion": rif_cliente,
+                "nombre_agente": cliente,
+                "pct_retencion_iva": pct_ret_str,
+                "n_comprobante_retencion": n_comp,
+                "fecha_recepcion_comprobante": fecha_emision,
+                "total_bs_factura": total_bs,
+                "observaciones": f"Retención inmediata Factura {n_factura}"
+            }
+            res_ret = fiscal_agent.registrar_retencion_iva(ret_payload)
+            if res_ret.success:
+                ret_res_data = res_ret.data
+                monto_retenido_bs = ret_res_data.get("monto_iva_retenido_bs", 0.0)
+                neto_bs = ret_res_data.get("neto_liquido_real_bs", total_bs - monto_retenido_bs)
+                neto_usd = round(neto_bs / tasa_bcv, 2)
+
+        # 3. Asentar ingreso en Libro Mayor con el Neto Líquido Real efectivamente recibido
+        trx_desc = (
+            f"Venta directa Factura N° {n_factura} (Neto tras Retención IVA {ret_res_data.get('pct_retencion', '75%') if ret_res_data else ''}) - {cliente}"
+            if tiene_retencion
+            else f"Venta directa Factura N° {n_factura} - {cliente}"
+        )
+        res_trx = self.record_transaction({
+            "type": "Ingreso",
+            "amount_usd": neto_usd,
+            "amount_bs": neto_bs,
+            "method": payment_method,
+            "category": "Ventas / Facturación",
+            "description": trx_desc,
+            "ref_code": n_factura,
+            "date": fecha_emision
+        })
+
+        # 4. Sincronizar en Google Sheets 'Lista de Clientes'
+        cliente_payload = {
+            "nombre": cliente,
+            "rif": rif_cliente,
+            "direccion": payload.get("direccion", ""),
+            "telefono": payload.get("telefono", ""),
+            "contacto": payload.get("contacto", ""),
+            "categoria": payload.get("categoria", "Empresarial"),
+            "ultima_facturacion": fecha_emision
+        }
+        res_cliente = fiscal_agent.sincronizar_cliente_en_sheets(cliente_payload)
+
+        return AgentResponse(
+            success=res_venta.success and res_trx.success,
+            data={
+                "camino": 3,
+                "n_factura": n_factura,
+                "cliente": cliente,
+                "rif_cliente": rif_cliente,
+                "monto_total_usd": monto_usd,
+                "total_bs": total_bs,
+                "neto_liquido_usd": neto_usd,
+                "neto_liquido_bs": neto_bs,
+                "monto_retenido_bs": monto_retenido_bs,
+                "retencion_aplicada": bool(ret_res_data),
+                "trx_id": res_trx.data.get("id") if res_trx.success else None,
+                "libro_ventas": res_venta.data if res_venta.success else None,
+                "sincronizacion_cliente": res_cliente.data if res_cliente.success else None
+            },
+            message=(
+                f"[Camino 3] Venta directa {n_factura} registrada. "
+                f"Ingreso neto de ${neto_usd:,.2f} USD asentado en caja. "
+                f"Cliente sincronizado en Google Sheets."
+            )
+        )
+
+    def procesar_camino_4_retencion_tardia(self, payload: Dict[str, Any]) -> AgentResponse:
+        """
+        Camino 4: Retención tardía (días o semanas después de la factura).
+        Carga el comprobante de retención, ubica la factura previamente emitida en el Libro de Ventas,
+        registra la retención vinculándola a la factura (col 14) y actualiza el saldo en CxC
+        sin duplicar la venta ni asentar ingresos ficticios en el Libro Mayor.
+        """
+        n_factura = str(payload.get("n_factura_vinculada", "")).strip()
+        n_comprobante = str(payload.get("n_comprobante_retencion", "")).strip()
+        fecha_recepcion = str(payload.get("fecha_recepcion_comprobante") or self.get_venezuela_now().strftime("%Y-%m-%d"))[:10]
+        pct_ret_str = str(payload.get("pct_retencion_iva", "75%"))
+        rif_agente = normalizar_rif(payload.get("rif_agente_retencion", ""))
+        nombre_agente = str(payload.get("nombre_agente", "")).strip()
+        observaciones = str(payload.get("observaciones", "")).strip()
+
+        if not n_factura:
+            return AgentResponse(success=False, message="N° de Factura Vinculada es obligatorio.")
+        if not n_comprobante:
+            return AgentResponse(success=False, message="N° de Comprobante de Retención es obligatorio.")
+
+        fiscal_agent = self.get_fiscal_agent()
+
+        # 1. Ubicar la factura en Libro de Ventas para obtener Total Bs real
+        factura_data = fiscal_agent.buscar_factura_en_libro_ventas(n_factura)
+        total_bs = float(payload.get("total_bs_factura", 0.0))
+        if factura_data:
+            total_bs = float(factura_data.get("total_bs", total_bs))
+            if not nombre_agente:
+                nombre_agente = factura_data.get("cliente", "")
+            if rif_agente == "N/A":
+                rif_agente = normalizar_rif(factura_data.get("rif_cliente", ""))
+
+        if total_bs <= 0:
+            # Fallback a tasa BCV si se pasó monto en USD
+            monto_usd = float(payload.get("monto_total_usd", 0.0))
+            if monto_usd > 0:
+                bcv_data = BCVExchangeRateProvider.get_official_rate()
+                tasa_bcv = float(bcv_data.get("rate", SystemConfig.DEFAULT_BCV_RATE))
+                total_bs = round(monto_usd * tasa_bcv, 2)
+
+        if total_bs <= 0:
+            return AgentResponse(success=False, message=f"No se pudo determinar el Total Bs de la factura {n_factura} para calcular la retención.")
+
+        # 2. Registrar la retención vinculada en Sheets
+        ret_payload = {
+            "n_factura_vinculada": n_factura,
+            "rif_agente_retencion": rif_agente,
+            "nombre_agente": nombre_agente,
+            "pct_retencion_iva": pct_ret_str,
+            "n_comprobante_retencion": n_comprobante,
+            "fecha_recepcion_comprobante": fecha_recepcion,
+            "total_bs_factura": total_bs,
+            "observaciones": f"Retención tardía comprobante N° {n_comprobante}. {observaciones}".strip()
+        }
+        res_ret = fiscal_agent.registrar_retencion_iva(ret_payload)
+        if not res_ret.success:
+            return res_ret
+
+        ret_data = res_ret.data
+        monto_retenido_bs = ret_data.get("monto_iva_retenido_bs", 0.0)
+
+        # 3. Actualizar CxC en cxc_cxp.json si existía saldo pendiente por retención
+        items = self._load_cxc_cxp()
+        cxc_actualizado = False
+        for it in items:
+            concept = str(it.get("concept", "")).lower()
+            if f"factura n° {n_factura.lower()}" in concept or f"factura {n_factura.lower()}" in concept:
+                it["notes"] = f"{it.get('notes', '')} | Retención tardía aplicada: Comp. {n_comprobante} por {monto_retenido_bs:,.2f} Bs ({ret_data.get('pct_retencion')})."
+                cxc_actualizado = True
+                break
+        if cxc_actualizado:
+            self._save_cxc_cxp(items)
+
+        # 4. Sincronizar en Google Sheets 'Lista de Clientes'
+        cliente_payload = {
+            "nombre": nombre_agente,
+            "rif": rif_agente,
+            "direccion": payload.get("direccion", ""),
+            "telefono": payload.get("telefono", ""),
+            "contacto": payload.get("contacto", ""),
+            "categoria": payload.get("categoria", "Empresarial"),
+            "ultima_facturacion": fecha_recepcion
+        }
+        res_cliente = fiscal_agent.sincronizar_cliente_en_sheets(cliente_payload)
+
+        return AgentResponse(
+            success=True,
+            data={
+                "camino": 4,
+                "n_factura": n_factura,
+                "n_comprobante": n_comprobante,
+                "monto_iva_retenido_bs": monto_retenido_bs,
+                "neto_liquido_bs": ret_data.get("neto_liquido_real_bs"),
+                "cxc_actualizada": cxc_actualizado,
+                "retencion": ret_data,
+                "sincronizacion_cliente": res_cliente.data if res_cliente.success else None
+            },
+            message=(
+                f"[Camino 4] Retención tardía para factura {n_factura} registrada exitosamente. "
+                f"Comprobante N° {n_comprobante} ({monto_retenido_bs:,.2f} Bs) vinculado. Sin duplicar ventas."
+            )
+        )

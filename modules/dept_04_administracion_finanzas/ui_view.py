@@ -24,6 +24,7 @@ from modules.dept_04_administracion_finanzas.detailed_breakdown_view import Deta
 from modules.dept_04_administracion_finanzas.cxc_cxp_view import CxcCxpView
 from modules.dept_04_administracion_finanzas.record_detail_modal import RecordDetailModal
 from modules.dept_04_administracion_finanzas.seniat_fiscal_view import SeniatFiscalView
+from modules.dept_04_administracion_finanzas.scans_preview_view import ScansPreviewView
 
 
 class AdminFinanzasView(ctk.CTkFrame):
@@ -39,10 +40,11 @@ class AdminFinanzasView(ctk.CTkFrame):
         vz_now = self.agent.get_venezuela_now()
         self._periodo_seleccionado = (vz_now.year, vz_now.month)
 
-        self.vista_actual = "libro_mayor"  # "libro_mayor", "desglose", "cxc_cxp", "seniat_fiscal"
+        self.vista_actual = "libro_mayor"  # "libro_mayor", "desglose", "cxc_cxp", "seniat_fiscal", "scans_preview"
         self.desglose_view = None
         self.cxc_cxp_view = None
         self.seniat_fiscal_view = None
+        self.scans_preview_view = None
 
         self._init_ui()
         self.actualizar_balance()
@@ -91,6 +93,19 @@ class AdminFinanzasView(ctk.CTkFrame):
         # Contenedor de Botones y Widget BCV en la Cabecera
         header_right = ctk.CTkFrame(header_frame, fg_color="transparent")
         header_right.pack(side="right", padx=15, pady=10)
+
+        # BOTÓN ESTRATÉGICO -1: Bandeja de Ingesta de Escaneos y OCR
+        self.btn_nav_scans = ctk.CTkButton(
+            header_right,
+            text="📥 Ingesta Escaneos",
+            width=165,
+            height=30,
+            font=Theme.FONT_BODY_BOLD,
+            fg_color="#d97706",
+            hover_color="#b45309",
+            command=self.alternar_vista_scans
+        )
+        self.btn_nav_scans.pack(side="right", padx=(8, 0))
 
         # BOTÓN ESTRATÉGICO 0: Módulo Fiscal SENIAT 2026
         self.btn_nav_seniat = ctk.CTkButton(
@@ -364,6 +379,10 @@ class AdminFinanzasView(ctk.CTkFrame):
         self.libro_mayor_frame.pack_forget()
         if self.cxc_cxp_view:
             self.cxc_cxp_view.pack_forget()
+        if self.seniat_fiscal_view:
+            self.seniat_fiscal_view.pack_forget()
+        if self.scans_preview_view:
+            self.scans_preview_view.pack_forget()
 
         if self.desglose_view is None:
             self.desglose_view = DetailedBreakdownView(
@@ -379,12 +398,18 @@ class AdminFinanzasView(ctk.CTkFrame):
         self.vista_actual = "desglose"
         self.btn_nav_desglose.configure(text="📖 Ver Libro Mayor", fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER)
         self.btn_nav_cxc_cxp.configure(text="💳 Cuentas CxC / CxP", fg_color="#0284c7", hover_color="#0369a1")
+        self.btn_nav_seniat.configure(text="⚖️ Módulo Fiscal SENIAT", fg_color="#059669", hover_color="#047857")
+        self.btn_nav_scans.configure(text="📥 Ingesta Escaneos", fg_color="#d97706", hover_color="#b45309")
 
     def mostrar_vista_cxc_cxp(self):
         """Oculta el Libro Mayor/Desglose y despliega la Vista de Cuentas por Cobrar y por Pagar."""
         self.libro_mayor_frame.pack_forget()
         if self.desglose_view:
             self.desglose_view.pack_forget()
+        if self.seniat_fiscal_view:
+            self.seniat_fiscal_view.pack_forget()
+        if self.scans_preview_view:
+            self.scans_preview_view.pack_forget()
 
         if self.cxc_cxp_view is None:
             self.cxc_cxp_view = CxcCxpView(
@@ -399,6 +424,8 @@ class AdminFinanzasView(ctk.CTkFrame):
         self.vista_actual = "cxc_cxp"
         self.btn_nav_cxc_cxp.configure(text="📖 Ver Libro Mayor", fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER)
         self.btn_nav_desglose.configure(text="📊 Desglose por Categorías", fg_color="#7c3aed", hover_color="#6d28d9")
+        self.btn_nav_seniat.configure(text="⚖️ Módulo Fiscal SENIAT", fg_color="#059669", hover_color="#047857")
+        self.btn_nav_scans.configure(text="📥 Ingesta Escaneos", fg_color="#d97706", hover_color="#b45309")
 
     def alternar_vista_seniat_fiscal(self):
         """Alterna entre la vista del Libro Mayor y el Módulo Fiscal SENIAT 2026."""
@@ -414,6 +441,8 @@ class AdminFinanzasView(ctk.CTkFrame):
             self.desglose_view.pack_forget()
         if self.cxc_cxp_view:
             self.cxc_cxp_view.pack_forget()
+        if self.scans_preview_view:
+            self.scans_preview_view.pack_forget()
 
         if self.seniat_fiscal_view is None:
             self.seniat_fiscal_view = SeniatFiscalView(
@@ -426,6 +455,40 @@ class AdminFinanzasView(ctk.CTkFrame):
         self.btn_nav_seniat.configure(text="📖 Ver Libro Mayor", fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER)
         self.btn_nav_desglose.configure(text="📊 Desglose por Categorías", fg_color="#7c3aed", hover_color="#6d28d9")
         self.btn_nav_cxc_cxp.configure(text="💳 Cuentas CxC / CxP", fg_color="#0284c7", hover_color="#0369a1")
+        self.btn_nav_scans.configure(text="📥 Ingesta Escaneos", fg_color="#d97706", hover_color="#b45309")
+
+    def alternar_vista_scans(self):
+        """Alterna entre la vista del Libro Mayor y la Ingesta de Escaneos."""
+        if self.vista_actual == "scans_preview":
+            self.mostrar_vista_libro_mayor()
+        else:
+            self.mostrar_vista_scans()
+
+    def mostrar_vista_scans(self):
+        """Muestra la vista de previsualización y confirmación de documentos escaneados."""
+        self.libro_mayor_frame.pack_forget()
+        if self.desglose_view:
+            self.desglose_view.pack_forget()
+        if self.cxc_cxp_view:
+            self.cxc_cxp_view.pack_forget()
+        if self.seniat_fiscal_view:
+            self.seniat_fiscal_view.pack_forget()
+
+        if self.scans_preview_view is None:
+            self.scans_preview_view = ScansPreviewView(
+                self.main_view_container,
+                agent=self.agent,
+                on_back_callback=self.mostrar_vista_libro_mayor
+            )
+        else:
+            self.scans_preview_view._refrescar_lista_pendientes()
+
+        self.scans_preview_view.pack(fill="both", expand=True)
+        self.vista_actual = "scans_preview"
+        self.btn_nav_scans.configure(text="📖 Ver Libro Mayor", fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER)
+        self.btn_nav_seniat.configure(text="⚖️ Módulo Fiscal SENIAT", fg_color="#059669", hover_color="#047857")
+        self.btn_nav_desglose.configure(text="📊 Desglose por Categorías", fg_color="#7c3aed", hover_color="#6d28d9")
+        self.btn_nav_cxc_cxp.configure(text="💳 Cuentas CxC / CxP", fg_color="#0284c7", hover_color="#0369a1")
 
     def mostrar_vista_libro_mayor(self):
         """Oculta las vistas secundarias y regresa a la vista principal del Libro Mayor."""
@@ -435,12 +498,15 @@ class AdminFinanzasView(ctk.CTkFrame):
             self.cxc_cxp_view.pack_forget()
         if self.seniat_fiscal_view:
             self.seniat_fiscal_view.pack_forget()
+        if self.scans_preview_view:
+            self.scans_preview_view.pack_forget()
 
         self.libro_mayor_frame.pack(fill="both", expand=True)
         self.vista_actual = "libro_mayor"
         self.btn_nav_seniat.configure(text="⚖️ Módulo Fiscal SENIAT", fg_color="#059669", hover_color="#047857")
         self.btn_nav_desglose.configure(text="📊 Desglose por Categorías", fg_color="#7c3aed", hover_color="#6d28d9")
         self.btn_nav_cxc_cxp.configure(text="💳 Cuentas CxC / CxP", fg_color="#0284c7", hover_color="#0369a1")
+        self.btn_nav_scans.configure(text="📥 Ingesta Escaneos", fg_color="#d97706", hover_color="#b45309")
         self.actualizar_balance()
 
     # ─── Visualización Ampliada en Grande del Registro Seleccionado ───────────
