@@ -11,6 +11,7 @@ Descripción: Agente de Publicidad y Marketing Estratégico B2B.
 """
 
 import os
+import re
 import json
 import random
 import datetime
@@ -64,12 +65,17 @@ FIRMA_FISCAL_SENIAT = (
     "Contacto corporativo: https://wa.me/584244949135"
 )
 
+# Límite estricto para Matriz_Contenido_Marketing_V3 / Make / Google Business Profile
+# (contando espacios en blanco y saltos de línea)
+MAX_CHARS_MATRIZ_MARKETING = 1450
+
 # Límites de caracteres por red social (con margen de seguridad)
 LIMITE_CHARS = {
-    "linkedin": 2900,   # Límite real: 3000
-    "instagram": 2100,  # Límite real: 2200
-    "whatsapp": 4000,   # Sin límite práctico
-    "default": 2100,
+    "google_business_profile": MAX_CHARS_MATRIZ_MARKETING,
+    "linkedin": MAX_CHARS_MATRIZ_MARKETING,
+    "instagram": MAX_CHARS_MATRIZ_MARKETING,
+    "whatsapp": MAX_CHARS_MATRIZ_MARKETING,
+    "default": MAX_CHARS_MATRIZ_MARKETING,
 }
 
 
@@ -370,30 +376,67 @@ class B2BMarketingAgent(BaseAgent):
         return f"https://wa.me/{num}"
 
     @staticmethod
-    def _aplicar_firma_fiscal(copy_text: str, max_chars: int = 2100) -> str:
+    def _aplicar_firma_fiscal(copy_text: str, max_chars: int = MAX_CHARS_MATRIZ_MARKETING) -> str:
         """
         Garantiza que el texto de la publicación incluya la firma fiscal obligatoria
-        (Providencia SNAT/2026/00080) al pie del copy, respetando el límite de caracteres.
-        Si el copy + firma supera el límite, trunca el copy (no la firma).
+        (Providencia SNAT/2026/00080) al pie del copy y verifica internamente que
+        la longitud total (incluyendo espacios y saltos de línea) nunca supere `max_chars`
+        (1.450 caracteres por defecto para Make / Google Business Profile).
+        Si el copy + firma supera el límite, ajusta el cuerpo de forma limpia preservando la firma.
         """
         firma = FIRMA_FISCAL_SENIAT
-        # Verificar si la firma ya está presente (doble inyección preventiva)
-        if "RIF: V-13508338-7" in copy_text:
-            return copy_text
+        cuerpo = (copy_text or "").strip()
 
-        # Calcular si hay espacio suficiente
-        texto_combinado = copy_text.rstrip() + firma
+        # Si Gemini ya incluyó la firma fiscal (total o parcialmente), extraer solo el cuerpo
+        # para normalizarla y aplicar la validación de longitud sobre el texto completo.
+        if "RIF: V-13508338-7" in cuerpo:
+            cuerpo = re.sub(
+                r"\n*[-—–]{1,3}\s*\n*Inversiones Reinaldo Golindano\s*\|\s*RIF:\s*V-13508338-7[\s\S]*$",
+                "",
+                cuerpo,
+                flags=re.IGNORECASE,
+            ).strip()
+            if "RIF: V-13508338-7" in cuerpo:
+                cuerpo = re.sub(
+                    r"\n*Inversiones Reinaldo Golindano\s*\|\s*RIF:\s*V-13508338-7[\s\S]*$",
+                    "",
+                    cuerpo,
+                    flags=re.IGNORECASE,
+                ).strip()
+
+        texto_combinado = cuerpo.rstrip() + firma
         if len(texto_combinado) <= max_chars:
             return texto_combinado
 
-        # Truncar el copy para dar cabida a la firma (firma NUNCA se omite)
-        espacio_para_copy = max_chars - len(firma) - 3  # -3 para "..."
-        copy_truncado = copy_text[:espacio_para_copy].rstrip() + "..."
+        # Ajustar el cuerpo para dar cabida a la firma (firma NUNCA se omite)
+        espacio_para_copy = max(0, max_chars - len(firma))
+        candidato = cuerpo[:espacio_para_copy].rstrip()
+
+        # Intentar corte limpio en fin de oración o palabra para no truncar a mitad de palabra
+        if len(cuerpo) > espacio_para_copy:
+            corte_oracion = max(candidato.rfind(". "), candidato.rfind(".\n"))
+            if corte_oracion >= int(espacio_para_copy * 0.70):
+                copy_ajustado = candidato[:corte_oracion + 1].rstrip()
+            else:
+                espacio_con_puntos = max(0, espacio_para_copy - 3)
+                sub = cuerpo[:espacio_con_puntos].rstrip()
+                ultimo_espacio = sub.rfind(" ")
+                if ultimo_espacio >= int(espacio_con_puntos * 0.75):
+                    sub = sub[:ultimo_espacio].rstrip()
+                copy_ajustado = sub + "..."
+        else:
+            copy_ajustado = candidato
+
+        resultado = copy_ajustado + firma
+        if len(resultado) > max_chars:
+            limite_duro = max(0, max_chars - len(firma) - 3)
+            resultado = cuerpo[:limite_duro].rstrip() + "..." + firma
+
         app_logger.warning(
-            f"[B2B-SENIAT] Copy truncado de {len(copy_text)} a {espacio_para_copy} chars "
-            f"para respetar límite de red social y garantizar firma fiscal."
+            f"[B2B-SENIAT] Copy ajustado de {len(texto_combinado)} a {len(resultado)} chars "
+            f"(límite máximo {max_chars}) garantizando firma fiscal."
         )
-        return copy_truncado + firma
+        return resultado
 
     def calcular_proximas_fechas_l_m_v(self, fecha_referencia: Optional[Any] = None) -> List[str]:
         """
@@ -478,7 +521,7 @@ ESTRUCTURA REQUERIDA DEL COPY:
 4. Hashtags profesionales B2B (máximo 6): etiquetas del sector industrial de Carabobo.
 
 REGLAS ADICIONALES:
-- Longitud: Entre 180 y 320 palabras. Denso en información de valor, sin relleno.
+- Longitud: Entre 120 y 175 palabras y MÁXIMO ESTRICTO de 1.350 caracteres en total (contando espacios, saltos de línea, hashtags y la firma fiscal), para garantizar que nunca supere los 1.450 caracteres requeridos por Make / Google Business Profile. Denso en información de valor, sin relleno.
 - El texto debe sonar como un artículo de consultoría industrial, no como publicidad agresiva.
 - NO incluir saludo de apertura del tipo "¡Hola!" o "Buenos días".
 - Mención geográfica obligatoria: Valencia, Guacara o San Diego (Carabobo).
@@ -628,8 +671,14 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
                         model_name="gemini-3-flash-preview",
                     )
 
-                    # Inyectar firma fiscal obligatoria
-                    copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
+                    # Inyectar firma fiscal obligatoria y verificar límite estricto (<= 1.450 chars)
+                    copy_text = self._aplicar_firma_fiscal(
+                        copy_text,
+                        max_chars=MAX_CHARS_MATRIZ_MARKETING,
+                    )
+                    app_logger.info(
+                        f"[B2B] ID {id_actual}: longitud verificada = {len(copy_text)}/{MAX_CHARS_MATRIZ_MARKETING} caracteres."
+                    )
                     primera_linea = copy_text.split("\n")[0].strip()[:100]
                     historial_titulos.append(primera_linea)
 
@@ -826,6 +875,8 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
             f"Redacta un artículo corporativo B2B formal sobre: '{tema}' "
             f"para {canal}, dirigido a empresas de Carabobo (Valencia, Guacara, San Diego). "
             f"Tono analítico y ejecutivo. Sin emojis excesivos. "
+            f"Extensión máxima estricta: 1.300 caracteres (incluyendo espacios y saltos de línea) "
+            f"para que con la firma fiscal no supere 1.450 caracteres. "
             f"Cierre con llamada a la acción hacia WhatsApp: {self.generar_enlace_whatsapp(tema)}"
         )
         copy_text = self.call_gemini(
@@ -833,7 +884,7 @@ Devuelve ÚNICAMENTE el texto del copy con la firma fiscal al pie. Sin explicaci
             system_instruction=INSTRUCCION_SISTEMA_B2B,
             model_name="gemini-3-flash-preview",
         )
-        copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=2100)
+        copy_text = self._aplicar_firma_fiscal(copy_text, max_chars=MAX_CHARS_MATRIZ_MARKETING)
         return AgentResponse(success=True, data={"copy": copy_text})
 
     def generar_propuesta_corporativa(self, payload: Dict[str, Any]) -> AgentResponse:

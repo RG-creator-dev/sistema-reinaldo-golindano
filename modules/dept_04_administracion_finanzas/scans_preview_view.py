@@ -61,6 +61,7 @@ class ScansPreviewView(ctk.CTkFrame):
         self._pending_files: List[Dict[str, Any]] = []
         self._selected_file_path: Optional[str] = None
         self._current_ctk_image: Optional[ctk.CTkImage] = None
+        self._updating_currency: bool = False
 
         # Variables de control
         self.var_tipo_doc = ctk.StringVar(value=DOC_TYPE_FACTURA_VENTA)
@@ -140,7 +141,7 @@ class ScansPreviewView(ctk.CTkFrame):
         main_content.pack(fill="both", expand=True, padx=15, pady=(0, 15))
 
         # ─── Panel Izquierdo: Lista de Archivos y Previsualizador de Imagen ────
-        left_panel = ctk.CTkFrame(main_content, fg_color=Theme.CARD_BG, width=380, corner_radius=10)
+        left_panel = ctk.CTkFrame(main_content, fg_color=Theme.CARD_BG, width=350, corner_radius=10)
         left_panel.pack(side="left", fill="y", padx=(0, 10))
         left_panel.pack_propagate(False)
 
@@ -198,10 +199,17 @@ class ScansPreviewView(ctk.CTkFrame):
         right_panel = ctk.CTkFrame(main_content, fg_color=Theme.CARD_BG, corner_radius=10)
         right_panel.pack(side="right", fill="both", expand=True)
 
-        self.scroll_form = ctk.CTkScrollableFrame(right_panel, fg_color="transparent")
-        self.scroll_form.pack(fill="both", expand=True, padx=15, pady=15)
+        self.scroll_form = ctk.CTkScrollableFrame(
+            right_panel,
+            fg_color="transparent",
+            scrollbar_button_color=Theme.CARD_BORDER,
+            scrollbar_button_hover_color=Theme.PRIMARY
+        )
+        self.scroll_form.pack(fill="both", expand=True, padx=10, pady=10)
 
         self._build_form_content(self.scroll_form)
+        self._bind_smooth_scroll(self.scroll_form)
+        self._bind_smooth_scroll(self.scroll_files)
 
     def _build_form_content(self, container):
         """Construye las secciones del formulario editable de confirmación."""
@@ -314,43 +322,57 @@ class ScansPreviewView(ctk.CTkFrame):
         grid3 = ctk.CTkFrame(sec3, fg_color="transparent")
         grid3.pack(fill="x", padx=12, pady=(0, 10))
 
-        # Fila 1: N° Factura, N° Control, Fecha Emisión
-        ctk.CTkLabel(grid3, text="N° Factura:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=5, pady=4)
-        self.entry_n_factura = ctk.CTkEntry(grid3, width=140, font=Theme.FONT_BODY)
-        self.entry_n_factura.grid(row=0, column=1, sticky="w", padx=5, pady=4)
+        # Fila 1: N° Factura, N° Control, Fecha Emisión (3 columnas responsivas)
+        row_doc = ctk.CTkFrame(grid3, fg_color="transparent")
+        row_doc.pack(fill="x", pady=(0, 6))
+        row_doc.columnconfigure((0, 1, 2), weight=1, uniform="doc3")
 
-        ctk.CTkLabel(grid3, text="N° Control:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, sticky="w", padx=5, pady=4)
-        self.entry_n_control = ctk.CTkEntry(grid3, width=140, font=Theme.FONT_BODY)
-        self.entry_n_control.grid(row=0, column=3, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(row_doc, text="N° Factura:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 2))
+        self.entry_n_factura = ctk.CTkEntry(row_doc, font=Theme.FONT_BODY)
+        self.entry_n_factura.grid(row=1, column=0, sticky="ew", padx=4)
 
-        ctk.CTkLabel(grid3, text="Fecha Emisión:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=4, sticky="w", padx=5, pady=4)
-        self.entry_fecha_emision = ctk.CTkEntry(grid3, width=130, font=Theme.FONT_BODY)
-        self.entry_fecha_emision.grid(row=0, column=5, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(row_doc, text="N° Control:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=4, pady=(0, 2))
+        self.entry_n_control = ctk.CTkEntry(row_doc, font=Theme.FONT_BODY)
+        self.entry_n_control.grid(row=1, column=1, sticky="ew", padx=4)
 
-        # Fila 2: Cliente, RIF, Categoría
-        ctk.CTkLabel(grid3, text="Cliente / Razón Social:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=1, column=0, sticky="w", padx=5, pady=4)
-        self.entry_cliente = ctk.CTkEntry(grid3, width=280, font=Theme.FONT_BODY)
-        self.entry_cliente.grid(row=1, column=1, columnspan=2, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(row_doc, text="Fecha Emisión:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, sticky="w", padx=4, pady=(0, 2))
+        self.entry_fecha_emision = ctk.CTkEntry(row_doc, font=Theme.FONT_BODY)
+        self.entry_fecha_emision.grid(row=1, column=2, sticky="ew", padx=4)
 
-        ctk.CTkLabel(grid3, text="RIF (Normalizado):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=1, column=3, sticky="w", padx=5, pady=4)
-        self.entry_rif = ctk.CTkEntry(grid3, width=150, font=Theme.FONT_BODY)
-        self.entry_rif.grid(row=1, column=4, columnspan=2, sticky="w", padx=5, pady=4)
+        # Fila 2: Cliente / Razón Social y RIF (Normalizado) (2 columnas responsivas)
+        row_cli = ctk.CTkFrame(grid3, fg_color="transparent")
+        row_cli.pack(fill="x", pady=(0, 6))
+        row_cli.columnconfigure(0, weight=2)
+        row_cli.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(row_cli, text="Cliente / Razón Social:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 2))
+        self.entry_cliente = ctk.CTkEntry(row_cli, font=Theme.FONT_BODY)
+        self.entry_cliente.grid(row=1, column=0, sticky="ew", padx=4)
+
+        ctk.CTkLabel(row_cli, text="RIF (Normalizado):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=4, pady=(0, 2))
+        self.entry_rif = ctk.CTkEntry(row_cli, font=Theme.FONT_BODY)
+        self.entry_rif.grid(row=1, column=1, sticky="ew", padx=4)
         self.entry_rif.bind("<FocusOut>", self._on_rif_focus_out)
 
-        # Fila 3: Monto USD, Tasa BCV, Total Bs
-        ctk.CTkLabel(grid3, text="Total USD ($):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=2, column=0, sticky="w", padx=5, pady=4)
-        self.entry_monto_usd = ctk.CTkEntry(grid3, width=140, font=Theme.FONT_BODY)
-        self.entry_monto_usd.grid(row=2, column=1, sticky="w", padx=5, pady=4)
+        # Fila 3: Total USD ($), Tasa BCV (Bs) y Total Bs (Bs) (3 columnas responsivas, bidireccional)
+        row_tot = ctk.CTkFrame(grid3, fg_color="transparent")
+        row_tot.pack(fill="x", pady=(0, 2))
+        row_tot.columnconfigure((0, 1, 2), weight=1, uniform="tot3")
+
+        ctk.CTkLabel(row_tot, text="Total USD ($):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 2))
+        self.entry_monto_usd = ctk.CTkEntry(row_tot, font=Theme.FONT_BODY)
+        self.entry_monto_usd.grid(row=1, column=0, sticky="ew", padx=4)
         self.entry_monto_usd.bind("<KeyRelease>", self._recalcular_totales_bs)
 
-        ctk.CTkLabel(grid3, text="Tasa BCV (Bs):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=2, column=2, sticky="w", padx=5, pady=4)
-        self.entry_tasa_bcv = ctk.CTkEntry(grid3, width=140, font=Theme.FONT_BODY)
-        self.entry_tasa_bcv.grid(row=2, column=3, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(row_tot, text="Tasa BCV (Bs):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=4, pady=(0, 2))
+        self.entry_tasa_bcv = ctk.CTkEntry(row_tot, font=Theme.FONT_BODY)
+        self.entry_tasa_bcv.grid(row=1, column=1, sticky="ew", padx=4)
         self.entry_tasa_bcv.bind("<KeyRelease>", self._recalcular_totales_bs)
 
-        ctk.CTkLabel(grid3, text="Total Bs (Calc):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=2, column=4, sticky="w", padx=5, pady=4)
-        self.entry_total_bs = ctk.CTkEntry(grid3, width=130, font=Theme.FONT_BODY, state="normal")
-        self.entry_total_bs.grid(row=2, column=5, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(row_tot, text="Total Bs (Bs):", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, sticky="w", padx=4, pady=(0, 2))
+        self.entry_total_bs = ctk.CTkEntry(row_tot, font=Theme.FONT_BODY, state="normal")
+        self.entry_total_bs.grid(row=1, column=2, sticky="ew", padx=4)
+        self.entry_total_bs.bind("<KeyRelease>", self._recalcular_usd_desde_bs)
 
         # Fila 4: Switch Agente Retención y Retenciones
         ret_box = ctk.CTkFrame(sec3, fg_color="transparent")
@@ -368,24 +390,25 @@ class ScansPreviewView(ctk.CTkFrame):
 
         self.ret_fields_frame = ctk.CTkFrame(ret_box, fg_color=Theme.CARD_BG, corner_radius=6)
         self.ret_fields_frame.pack(fill="x", pady=(0, 4))
+        self.ret_fields_frame.columnconfigure((0, 1, 2), weight=1, uniform="ret3")
 
-        ctk.CTkLabel(self.ret_fields_frame, text="% Retención:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, padx=8, pady=6, sticky="w")
+        ctk.CTkLabel(self.ret_fields_frame, text="% Retención:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, padx=8, pady=(6, 2), sticky="w")
         self.opt_pct_ret = ctk.CTkOptionMenu(
             self.ret_fields_frame,
             values=["75%", "100%"],
             variable=self.var_pct_retencion,
-            width=90,
-            font=Theme.FONT_SMALL
+            font=Theme.FONT_SMALL,
+            command=lambda _v=None: self._recalcular_totales_bs()
         )
-        self.opt_pct_ret.grid(row=0, column=1, padx=6, pady=6, sticky="w")
+        self.opt_pct_ret.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(self.ret_fields_frame, text="N° Comprobante:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, padx=8, pady=6, sticky="w")
-        self.entry_n_comprobante = ctk.CTkEntry(self.ret_fields_frame, width=140, font=Theme.FONT_SMALL)
-        self.entry_n_comprobante.grid(row=0, column=3, padx=6, pady=6, sticky="w")
+        ctk.CTkLabel(self.ret_fields_frame, text="N° Comprobante:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=1, padx=8, pady=(6, 2), sticky="w")
+        self.entry_n_comprobante = ctk.CTkEntry(self.ret_fields_frame, font=Theme.FONT_SMALL)
+        self.entry_n_comprobante.grid(row=1, column=1, padx=8, pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(self.ret_fields_frame, text="IVA Retenido Bs:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=4, padx=8, pady=6, sticky="w")
-        self.entry_monto_ret_bs = ctk.CTkEntry(self.ret_fields_frame, width=130, font=Theme.FONT_SMALL)
-        self.entry_monto_ret_bs.grid(row=0, column=5, padx=6, pady=6, sticky="w")
+        ctk.CTkLabel(self.ret_fields_frame, text="IVA Retenido Bs:", font=Theme.FONT_SMALL, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, padx=8, pady=(6, 2), sticky="w")
+        self.entry_monto_ret_bs = ctk.CTkEntry(self.ret_fields_frame, font=Theme.FONT_SMALL)
+        self.entry_monto_ret_bs.grid(row=1, column=2, padx=8, pady=(0, 8), sticky="ew")
 
         # SECCIÓN 4: Datos para Sincronización en 'Lista de Clientes' (8 columnas oficiales)
         sec4 = ctk.CTkFrame(container, fg_color=Theme.BG_DARK, corner_radius=8)
@@ -402,33 +425,35 @@ class ScansPreviewView(ctk.CTkFrame):
             sec4,
             text="🛡️ Protección estricta: Si el cliente ya existe, se preservan intactos Contacto y Teléfono sin sobreescribir.",
             font=Theme.FONT_SMALL,
-            text_color=Theme.SUCCESS
+            text_color=Theme.SUCCESS,
+            wraplength=580,
+            justify="left"
         ).pack(anchor="w", padx=12, pady=(0, 8))
 
         grid4 = ctk.CTkFrame(sec4, fg_color="transparent")
         grid4.pack(fill="x", padx=12, pady=(0, 10))
+        grid4.columnconfigure((0, 1, 2), weight=1, uniform="cli3")
 
-        ctk.CTkLabel(grid4, text="Contacto:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=5, pady=4)
-        self.entry_contacto = ctk.CTkEntry(grid4, width=180, font=Theme.FONT_BODY)
-        self.entry_contacto.grid(row=0, column=1, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(grid4, text="Contacto:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=4, pady=(0, 2))
+        self.entry_contacto = ctk.CTkEntry(grid4, font=Theme.FONT_BODY)
+        self.entry_contacto.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 6))
 
-        ctk.CTkLabel(grid4, text="Teléfono:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, sticky="w", padx=5, pady=4)
-        self.entry_telefono = ctk.CTkEntry(grid4, width=150, font=Theme.FONT_BODY)
-        self.entry_telefono.grid(row=0, column=3, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(grid4, text="Teléfono:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=4, pady=(0, 2))
+        self.entry_telefono = ctk.CTkEntry(grid4, font=Theme.FONT_BODY)
+        self.entry_telefono.grid(row=1, column=1, sticky="ew", padx=4, pady=(0, 6))
 
-        ctk.CTkLabel(grid4, text="Categoría:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=4, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(grid4, text="Categoría:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=0, column=2, sticky="w", padx=4, pady=(0, 2))
         self.opt_categoria = ctk.CTkOptionMenu(
             grid4,
             values=["Empresarial", "Industrial", "Particular", "Taller"],
             variable=self.var_categoria_cliente,
-            width=130,
             font=Theme.FONT_BODY
         )
-        self.opt_categoria.grid(row=0, column=5, sticky="w", padx=5, pady=4)
+        self.opt_categoria.grid(row=1, column=2, sticky="ew", padx=4, pady=(0, 6))
 
-        ctk.CTkLabel(grid4, text="Dirección:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=1, column=0, sticky="w", padx=5, pady=4)
-        self.entry_direccion = ctk.CTkEntry(grid4, width=580, font=Theme.FONT_BODY)
-        self.entry_direccion.grid(row=1, column=1, columnspan=5, sticky="w", padx=5, pady=4)
+        ctk.CTkLabel(grid4, text="Dirección:", font=Theme.FONT_BODY_BOLD, text_color=Theme.TEXT_MUTED).grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(0, 2))
+        self.entry_direccion = ctk.CTkEntry(grid4, font=Theme.FONT_BODY)
+        self.entry_direccion.grid(row=3, column=0, columnspan=3, sticky="ew", padx=4, pady=(0, 4))
 
         # SECCIÓN 5: Observaciones y Barra de Confirmación
         sec5 = ctk.CTkFrame(container, fg_color=Theme.BG_DARK, corner_radius=8)
@@ -893,8 +918,25 @@ class ScansPreviewView(ctk.CTkFrame):
             norm = normalizar_rif(actual)
             self._set_entry_text(self.entry_rif, norm)
 
+    def _bind_smooth_scroll(self, scroll_frame: ctk.CTkScrollableFrame):
+        """Habilita el desplazamiento vertical fluido con la rueda del mouse sobre el panel."""
+        def _on_mousewheel(event):
+            try:
+                canvas = scroll_frame._parent_canvas
+                delta = -1 * int(event.delta / 120) if event.delta else 0
+                if delta:
+                    canvas.yview_scroll(delta, "units")
+            except Exception:
+                pass
+
+        scroll_frame.bind("<Enter>", lambda _e: scroll_frame.bind_all("<MouseWheel>", _on_mousewheel), add="+")
+        scroll_frame.bind("<Leave>", lambda _e: scroll_frame.unbind_all("<MouseWheel>"), add="+")
+
     def _recalcular_totales_bs(self, event=None):
-        """Calcula Total Bs en tiempo real a partir de Monto USD y Tasa BCV."""
+        """Calcula Total Bs en tiempo real a partir de Monto USD y Tasa BCV (sin bucles)."""
+        if self._updating_currency:
+            return
+        self._updating_currency = True
         try:
             usd_str = self.entry_monto_usd.get().replace(",", ".").strip()
             bcv_str = self.entry_tasa_bcv.get().replace(",", ".").strip()
@@ -912,6 +954,34 @@ class ScansPreviewView(ctk.CTkFrame):
                     self._set_entry_text(self.entry_monto_ret_bs, f"{ret_bs:.2f}")
         except Exception:
             pass
+        finally:
+            self._updating_currency = False
+
+    def _recalcular_usd_desde_bs(self, event=None):
+        """Calcula Total USD en tiempo real cuando el usuario edita Total Bs manualmente (sin bucles)."""
+        if self._updating_currency:
+            return
+        self._updating_currency = True
+        try:
+            bs_str = self.entry_total_bs.get().replace(",", ".").strip()
+            bcv_str = self.entry_tasa_bcv.get().replace(",", ".").strip()
+            if bs_str and bcv_str:
+                tot_bs = float(bs_str)
+                bcv = float(bcv_str)
+                if bcv > 0:
+                    usd = round(tot_bs / bcv, 2)
+                    self._set_entry_text(self.entry_monto_usd, f"{usd:.2f}")
+
+                    # Recalcular retención estimada si aplica
+                    if self.var_es_agente_ret.get():
+                        pct = 0.75 if "75" in self.var_pct_retencion.get() else 1.0
+                        iva_total = (tot_bs / 1.16) * 0.16
+                        ret_bs = round(iva_total * pct, 2)
+                        self._set_entry_text(self.entry_monto_ret_bs, f"{ret_bs:.2f}")
+        except Exception:
+            pass
+        finally:
+            self._updating_currency = False
 
     def _buscar_coincidencias_caja(self):
         """Busca en el Libro Mayor transacciones candidatas a cruce por cliente y monto."""

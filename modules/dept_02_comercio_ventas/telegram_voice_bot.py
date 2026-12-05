@@ -19,6 +19,7 @@ import telebot
 from telebot import apihelper
 from config import SystemConfig
 from core.logger import app_logger
+from core.event_bus import event_bus
 from modules.dept_02_comercio_ventas.quote_catalog_agent import QuoteCatalogAgent
 from modules.dept_04_administracion_finanzas.payment_gateways import BCVExchangeRateProvider
 
@@ -39,7 +40,62 @@ class TelegramBotController:
         self.activity_log: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
 
+        event_bus.subscribe(
+            "Comercio y Ventas.cotizador_catalogo.quote_generated",
+            self._on_quote_generated
+        )
         self._setup_bot()
+
+    def _on_quote_generated(self, event_data: Dict[str, Any]):
+        """Oyente de EventBus: garantiza persistencia en QUOTES_FILE y disponibilidad en /api/sync."""
+        try:
+            record = event_data.get("payload") if isinstance(event_data, dict) and "payload" in event_data else event_data
+            if not isinstance(record, dict) or not record.get("quote_id"):
+                return
+
+            quotes_file = getattr(SystemConfig, "QUOTES_FILE", "data/cotizaciones.json")
+            os.makedirs(os.path.dirname(quotes_file), exist_ok=True)
+
+            with self._lock:
+                records = []
+                if os.path.exists(quotes_file):
+                    try:
+                        with open(quotes_file, "r", encoding="utf-8") as f:
+                            records = json.load(f)
+                    except Exception:
+                        records = []
+
+                sig = (
+                    str(record.get("date", "")).strip(),
+                    str(record.get("client_name", "")).strip(),
+                    round(float(record.get("total_usd", 0.0) or 0.0), 2),
+                )
+                ya_existe = any(
+                    (
+                        str(r.get("date", "")).strip(),
+                        str(r.get("client_name", "")).strip(),
+                        round(float(r.get("total_usd", 0.0) or 0.0), 2),
+                    ) == sig
+                    for r in records
+                )
+                if not ya_existe:
+                    records.append(record)
+                    with open(quotes_file, "w", encoding="utf-8") as f:
+                        json.dump(records, f, indent=2, ensure_ascii=False)
+
+            # Notificar al servidor Flask local (/api/sync) si está activo en otro proceso (Render)
+            try:
+                import requests
+                port = os.getenv("PORT", "10000")
+                requests.post(
+                    f"http://127.0.0.1:{port}/api/sync",
+                    json={"cotizaciones": [record]},
+                    timeout=3
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            app_logger.warning(f"Error en oyente quote_generated: {e}")
 
     def _setup_bot(self):
         if not self.token:
@@ -225,31 +281,8 @@ class TelegramBotController:
                 else:
                     self.bot.send_message(chat_id, caption)
 
-                # --- BLOQUE DE PERSISTENCIA LOCAL PARA LA APP DE ESCRITORIO ---
-                try:
-                    quotes_file = "data/quotes.json"
-                    os.makedirs(os.path.dirname(quotes_file), exist_ok=True)
-                    all_quotes = []
-                    if os.path.exists(quotes_file):
-                        with open(quotes_file, "r", encoding="utf-8") as qf:
-                            all_quotes = json.load(qf)
-                    
-                    quote_record = {
-                        "quote_id": quote_id,
-                        "client_name": user_name,
-                        "total_usd": total_usd,
-                        "total_bs": total_bs,
-                        "bcv_rate": bcv,
-                        "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "pdf_path": pdf_path
-                    }
-                    all_quotes.append(quote_record)
-                    with open(quotes_file, "w", encoding="utf-8") as qf:
-                        json.dump(all_quotes, qf, indent=2, ensure_ascii=False)
-                except Exception as save_err:
-                    app_logger.error(f"Error guardando cotización local: {save_err}")
-                # -------------------------------------------------------------
-
+                # QuoteCatalogAgent ya persiste el registro completo en SystemConfig.QUOTES_FILE
+                # y emite el evento 'quote_generated' al oyente registrado en EventBus.
                 self._log_activity(user_name, "PDF Entregado", f"{quote_id} - ${total_usd}")
 
             else:

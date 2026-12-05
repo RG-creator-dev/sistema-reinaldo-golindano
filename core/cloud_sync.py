@@ -8,6 +8,7 @@ Descripción: Motor de sincronización optimizado hacia el servidor en la nube
 """
 
 import os
+import re
 import json
 import time
 import requests
@@ -155,18 +156,49 @@ class CloudSyncManager:
         if isinstance(remote_quotes, list) and remote_quotes:
             local_quotes_path = getattr(SystemConfig, "QUOTES_FILE", "data/cotizaciones.json")
             local_quotes = self._read_json_file(local_quotes_path)
-            
+
+            def _quote_signature(q_item: Dict[str, Any]):
+                return (
+                    str(q_item.get("date", "")).strip(),
+                    str(q_item.get("client_name", "")).strip(),
+                    round(float(q_item.get("total_usd", 0.0) or 0.0), 2),
+                )
+
+            def _next_local_quote_id(quotes_list: List[Dict[str, Any]]) -> str:
+                max_num = 1000
+                for item in quotes_list:
+                    nums = re.findall(r"\d+", str(item.get("quote_id", "")))
+                    if nums:
+                        num = int(nums[0])
+                        if num > max_num:
+                            max_num = num
+                return f"COT-{max_num + 1}"
+
             existing_quote_map = {r.get("quote_id"): r for r in local_quotes if r.get("quote_id")}
+            existing_signatures = {_quote_signature(r) for r in local_quotes}
             added_quotes_count = 0
 
             # Primero unificamos cotizaciones nuevas de la nube al archivo local
+            # Detectando duplicados reales por firma (fecha, cliente, total_usd) y resolviendo
+            # choques de correlativo (ej. COT-1001 generado tras reinicio en Render).
             for q in remote_quotes:
-                qid = q.get("quote_id") or f"COT-{int(time.time())}"
-                q["quote_id"] = qid
-                if qid not in existing_quote_map:
-                    local_quotes.append(q)
-                    existing_quote_map[qid] = q
-                    added_quotes_count += 1
+                q_copy = dict(q)
+                sig = _quote_signature(q_copy)
+                if sig in existing_signatures:
+                    continue
+
+                qid = str(q_copy.get("quote_id") or "").strip()
+                if not qid or qid in existing_quote_map:
+                    if qid:
+                        q_copy["remote_quote_id"] = qid
+                    qid = _next_local_quote_id(local_quotes)
+                    q_copy["quote_id"] = qid
+                    q_copy["pdf_path"] = ""
+
+                local_quotes.append(q_copy)
+                existing_quote_map[qid] = q_copy
+                existing_signatures.add(sig)
+                added_quotes_count += 1
 
             # SEGUNDO: PASADA GENERAL SOBRE TODAS LAS COTIZACIONES LOCALES
             # Esto garantiza que CUALQUIER cotización sin PDF físico en la PC lo genere ahora mismo

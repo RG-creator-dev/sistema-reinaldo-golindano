@@ -256,16 +256,23 @@ def _merge_incoming_data(incoming: dict) -> dict:
     if "cotizaciones" in incoming and isinstance(incoming["cotizaciones"], list):
         q_path = getattr(SystemConfig, "QUOTES_FILE", "data/cotizaciones.json")
         server_quotes = _read_json_safe(q_path)
-        existing_q_ids = {q.get("quote_id") for q in server_quotes if q.get("quote_id")}
+
+        def _q_sig(q_item):
+            return (
+                str(q_item.get("date", "")).strip(),
+                str(q_item.get("client_name", "")).strip(),
+                round(float(q_item.get("total_usd", 0.0) or 0.0), 2),
+            )
+
+        existing_q_sigs = {_q_sig(q) for q in server_quotes}
 
         added_q = 0
         for q in incoming["cotizaciones"]:
-            qid = q.get("quote_id")
-            if qid and qid in existing_q_ids:
+            sig = _q_sig(q)
+            if sig in existing_q_sigs:
                 continue
             server_quotes.append(q)
-            if qid:
-                existing_q_ids.add(qid)
+            existing_q_sigs.add(sig)
             added_q += 1
 
         if added_q > 0:

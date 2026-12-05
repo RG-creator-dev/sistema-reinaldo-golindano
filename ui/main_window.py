@@ -83,6 +83,7 @@ class MainWindow(ctk.CTk):
 
         # Suscribir eventos del EventBus
         event_bus.subscribe("cloud_sync_completed", self._on_cloud_sync_completed_event)
+        event_bus.subscribe("Comercio y Ventas.cotizador_catalogo.quote_generated", self._on_cloud_sync_completed_event)
 
     def _start_telegram_daemon(self):
         """Inicia el bot de Telegram en modo local únicamente si está habilitado expresamente en la configuración."""
@@ -382,7 +383,6 @@ class MainWindow(ctk.CTk):
                 text=status_txt,
                 text_color=Theme.SUCCESS
             )
-            self._refrescar_vista_activa()
             if is_manual:
                 from tkinter import messagebox
                 messagebox.showinfo(
@@ -408,8 +408,11 @@ class MainWindow(ctk.CTk):
                 )
 
     def _on_cloud_sync_completed_event(self, data: dict):
-        """Manejador de evento de sincronización completada."""
-        self._refrescar_vista_activa()
+        """Manejador thread-safe de eventos para refrescar la vista en el hilo principal."""
+        try:
+            self.after(0, self._refrescar_vista_activa)
+        except Exception:
+            pass
 
     def _refrescar_vista_activa(self):
         """Notifica a la vista activa que refresque sus tablas, KPIs o balances."""

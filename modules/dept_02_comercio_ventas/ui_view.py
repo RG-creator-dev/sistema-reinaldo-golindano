@@ -203,18 +203,26 @@ class ComercioVentasView(ctk.CTkFrame):
             messagebox.showerror("Error", resp.message)
 
     def _cargar_historial_cotizaciones(self):
-        for it in self.tree_cotizaciones.get_children():
-            self.tree_cotizaciones.delete(it)
+        children = self.tree_cotizaciones.get_children()
+        if children:
+            self.tree_cotizaciones.delete(*children)
 
         if os.path.exists(SystemConfig.QUOTES_FILE):
             import json
             try:
                 with open(SystemConfig.QUOTES_FILE, "r", encoding="utf-8") as f:
                     recs = json.load(f)
+                vistos = set()
                 for r in reversed(recs):
+                    qid = str(r.get("quote_id", "")).strip()
+                    fecha = str(r.get("date", "")).strip()
+                    clave = (qid, fecha)
+                    if clave in vistos:
+                        continue
+                    vistos.add(clave)
                     self.tree_cotizaciones.insert("", "end", values=(
-                        r.get("quote_id", ""),
-                        r.get("date", ""),
+                        qid,
+                        fecha,
                         r.get("client_name", ""),
                         f"${r.get('total_usd', 0.0):,.2f}",
                         f"{r.get('total_bs', 0.0):,.2f} Bs"
